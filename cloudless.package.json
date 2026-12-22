@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "identity": "team.cloudless.markdown-artifacts",
+  "version": "1.0.0",
+  "presentation": {
+    "displayName": "Markdown Artifacts",
+    "description": "Describe what this Package does for a Workspace."
+  },
+  "protocol": { "major": 1, "minMinor": 0, "maxMinor": 1 },
+  "backends": [{
+    "target": "aarch64-apple-darwin",
+    "path": "backend/cloudless-generated-package-backend-aarch64-apple-darwin",
+    "size": 0,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  }],
+  "ui": {
+    "entrypoint": { "path": "ui/index.js", "size": 0, "sha256": "0000000000000000000000000000000000000000000000000000000000000000" },
+    "assets": [],
+    "contract": { "path": "ui/contract.json", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+  },
+  "capabilities": []
+}
