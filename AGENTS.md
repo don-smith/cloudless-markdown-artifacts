@@ -33,7 +33,7 @@ Package UI
 
 `ui-contract.json` defines the requests that may cross this path. Treat it as the shared boundary between the UI and Backend. Change the contract before implementing a new request on either side.
 
-The contract declares the reader's operations: `root.get`, `root.set`, `root.clear`, `tree.snapshot`, `document.read` and `asset.read`, the subscriptions `picker.choose` and `changed`, and `ui_state.get` and `ui_state.put` for remembered UI state, all under `markdown-artifacts.`. Until a folder can be mapped, every reader operation answers `markdown-artifacts.root_not_set`. The Package has one bundled ESM UI entrypoint with a main view and a `settings` view, one UI contract, no UI assets, and no Semantic Capabilities. The source manifest declares Backends for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`; each build assembles only the native one.
+The contract declares the reader's operations: `root.get`, `root.set`, `root.clear`, `tree.snapshot`, `document.read` and `asset.read`, the subscriptions `picker.choose` and `changed`, and `ui_state.get` and `ui_state.put` for remembered UI state, all under `markdown-artifacts.`. One read-only folder is mapped with the native folder chooser (`picker.choose`) or a typed path, and stored as `root.json` (`schemaVersion: 1`) in the Package Data Directory; that is the only persisted record. `tree.snapshot` pages a `.gitignore`-aware index of the folder. `document.read` and `asset.read` check the root and the path, and answer `markdown-artifacts.not_found` until the reader exists; `changed` stays open without events until the watcher exists. The Package never writes to the mapped folder. The Package has one bundled ESM UI entrypoint with a main view and a `settings` view, one UI contract, no UI assets, and no Semantic Capabilities. The source manifest declares Backends for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`; each build assembles only the native one.
 
 ## Project map
 
@@ -42,9 +42,17 @@ The contract declares the reader's operations: `root.get`, `root.set`, `root.cle
 | `cloudless.package.json` | Declares Package identity, compatibility, Backend artifacts, UI artifacts, the UI contract, assets, and required capabilities. |
 | `ui-contract.json` | Contains closed JSON schemas for every UI request, response, subscription request, and event. |
 | `backend/src/lib.rs` | Owns domain behavior, lifecycle handling, validation, and Package data. |
-| `backend/src/main.rs` | Starts the Backend through the vendored SDK. Keep it thin. |
+| `backend/src/root.rs` | Checks the mapped folder and reads and writes `root.json`. |
+| `backend/src/paths.rs` | Checks relative paths and resolves them under the canonical root. |
+| `backend/src/index.rs` | Walks, classifies and orders the folder, tracks the listing revision, and pages `tree.snapshot`. |
+| `backend/src/picker.rs`, `picker_helper.rs` | The native folder chooser in a helper child process, lifted from Skill Sets. |
+| `backend/src/main.rs` | Runs the folder chooser helper for `--markdown-artifacts-picker`, otherwise starts the Backend through the vendored SDK. Keep it thin. |
 | `backend/tests/` | Exercises Backend behavior through the SDK test harness, with no protocol frames. |
 | `ui/src/index.ts` | Mounts the Package UI, with its SDK panel layout, and communicates through the supplied `PackageClient`. |
+| `ui/src/source.ts` | `ReaderSource`, the only data seam for rendering, and `FolderMapping`, both over the `PackageClient`. |
+| `ui/src/settings.ts` | The settings view and the folder form it shares with the first-run prompt. |
+| `ui/src/tree-view.ts` | The Files tree: ARIA tree keys, filter, Expand all and Collapse all. |
+| `ui/src/reader/` | Pure modules copied from MD Here, each with a provenance header. |
 | `ui/src/styles.ts` | Holds this Package's CSS, adopted into the mount and removed on unmount. |
 | `ui/src/contract.generated.ts` | Generated request and response types. Regenerate it; never edit it. |
 | `ui/src/index.test.ts` | Exercises UI behavior with the UI SDK's fake Package client. |

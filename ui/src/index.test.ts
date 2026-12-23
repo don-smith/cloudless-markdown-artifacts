@@ -12,28 +12,37 @@ import type { PackageContract, UiState } from "./contract.generated";
 import { mount } from "./index";
 
 const ROOT_GET = "markdown-artifacts.root.get";
+const ROOT_SET = "markdown-artifacts.root.set";
+const SNAPSHOT = "markdown-artifacts.tree.snapshot";
 const UI_STATE_GET = "markdown-artifacts.ui_state.get";
 const UI_STATE_PUT = "markdown-artifacts.ui_state.put";
+const ROOT = { rootId: "0123456789abcdef0123456789abcdef", path: "/home/someone/notes" };
+const ENTRIES = [
+  { depth: 0, name: "guides", kind: "folder" },
+  { depth: 1, name: "a2.md", kind: "markdown" },
+  { depth: 1, name: "a10.md", kind: "markdown" },
+  { depth: 0, name: "README.md", kind: "markdown" },
+];
 
 type Requests = PackageContract["requests"];
 type RootGetHandler = (payload: PackageValue, signal?: AbortSignal) =>
   Requests[typeof ROOT_GET]["response"] | Promise<Requests[typeof ROOT_GET]["response"]>;
 
-function rootNotSet(): never {
-  throw createPackageRequestError({
-    packageError: { code: "markdown-artifacts.root_not_set", retryable: false },
-  });
-}
-
 function fakeClient(overrides: {
   rootGet?: RootGetHandler;
+  snapshot?: () => PackageValue;
   remembered?: UiState | null;
   saved?: UiState[];
 } = {}) {
   return createFakePackageClient({
     contract: uiContract,
     requests: {
-      [ROOT_GET]: overrides.rootGet ?? rootNotSet,
+      [ROOT_GET]: overrides.rootGet ?? (() => ({ root: null, pickerAvailable: false })),
+      [ROOT_SET]: (payload: PackageValue) => ({
+        root: { rootId: ROOT.rootId, path: (payload as { path: string }).path },
+      }),
+      [SNAPSHOT]: overrides.snapshot
+        ?? (() => ({ revision: 1, entries: ENTRIES, nextCursor: null, truncated: false, diagnostics: [] })),
       [UI_STATE_GET]: () => ({ state: overrides.remembered ?? null }),
       [UI_STATE_PUT]: (payload: PackageValue) => {
         overrides.saved?.push((payload as Requests[typeof UI_STATE_PUT]["request"]).state);
@@ -56,20 +65,25 @@ function setup(
     ...options,
   }));
   const panel = () => root.querySelector<HTMLElement>('.cloudless-panel-side[data-panel-id="files"]')!;
-  return { root, unmount, panel, sheetsBefore };
+  const main = () => root.querySelector<HTMLElement>(".cloudless-panels__main")!;
+  const rows = () => [...panel().querySelectorAll<HTMLElement>('[role="treeitem"]')];
+  const row = (name: string) => rows().find((candidate) => candidate.getAttribute("aria-label") === name);
+  const action = (name: string) =>
+    [...panel().querySelectorAll<HTMLButtonElement>(".cloudless-panel-side__actions button")]
+      .find((candidate) => candidate.textContent === name)!;
+  return { root, unmount, panel, main, rows, row, action, sheetsBefore };
 }
 
 async function settle(): Promise<void> {
-  for (let index = 0; index < 10; index += 1) await Promise.resolve();
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
 }
 
 describe("main view", () => {
-  it("mounts synchronously with a Files panel and shows that no folder is mapped", async () => {
+  it("mounts synchronously with a Files panel and prompts for a folder when none is mapped", async () => {
     const client = fakeClient();
-    const { root, unmount, panel, sheetsBefore } = setup(client);
+    const { root, unmount, panel, main, action, sheetsBefore } = setup(client);
 
-    const main = root.querySelector<HTMLElement>(".cloudless-panels__main")!;
-    expect(main.textContent).toContain("Loading…");
+    expect(main().textContent).toContain("Loading…");
     expect(panel().querySelector("h2")?.textContent).toBe("Files");
     expect(root.querySelector('[role="separator"]')?.getAttribute("aria-label")).toBe("Resize Files");
     // The SDK kit and this Package's own sheet.
@@ -77,21 +91,93 @@ describe("main view", () => {
     await settle();
 
     expect(client.calls.map(({ operation }) => operation).sort()).toEqual([ROOT_GET, UI_STATE_GET].sort());
-    expect(main.querySelector("h1")?.textContent).toBe("No folder mapped");
-    expect(main.textContent).not.toContain("Loading…");
-    expect(main.querySelector('[role="alert"]')).toBeNull();
-    expect(panel().textContent).toContain("No folder mapped");
+    expect(main().querySelector("h1")?.textContent).toBe("Choose a folder to read");
+    expect(main().querySelector('input[name="path"]')).not.toBeNull();
+    // This build has no chooser, so only the typed path is offered.
+    const choose = [...main().querySelectorAll("button")].find((b) => b.textContent === "Choose folder…");
+    expect(choose?.hidden).toBe(true);
+    expect(main().textContent).not.toContain("Loading…");
+    expect(main().querySelector('[role="alert"]:not([hidden])')).toBeNull();
+    expect(panel().textContent).toContain("No folder mapped.");
+    expect(panel().querySelector<HTMLElement>(".tree-view")!.hidden).toBe(true);
+    expect(action("Expand all").disabled).toBe(true);
+    expect(action("Collapse all").disabled).toBe(true);
 
     await unmount();
   });
 
-  it("shows the same empty state when the Backend reports no root", async () => {
-    const client = fakeClient({ rootGet: () => ({ root: null, pickerAvailable: false }) });
-    const { root, unmount } = setup(client);
+  it("lists the folder once a typed path is mapped from the first-run prompt", async () => {
+    const client = fakeClient();
+    const { root, unmount, rows } = setup(client);
     await settle();
 
-    expect(root.querySelector(".cloudless-panels__main h1")?.textContent).toBe("No folder mapped");
+    root.querySelector<HTMLInputElement>('input[name="path"]')!.value = "/home/someone/typed";
+    root.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await settle();
 
+    expect(client.calls.find(({ operation }) => operation === ROOT_SET)?.payload).toEqual({ path: "/home/someone/typed" });
+    expect(client.calls.at(-1)?.operation).toBe(SNAPSHOT);
+    expect(root.querySelector('input[name="path"]')).toBeNull();
+    expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["guides", "a2.md", "a10.md", "README.md"]);
+
+    await unmount();
+  });
+
+  it("lists the mapped folder, opens a file, and expands and collapses every folder", async () => {
+    const client = fakeClient({ rootGet: () => ({ root: ROOT, pickerAvailable: true }) });
+    const { unmount, main, row, action } = setup(client);
+    await settle();
+
+    expect(main().querySelector("h1")?.textContent).toBe("notes");
+    expect(main().textContent).toContain("Select a file to read it.");
+
+    row("a10.md")!.click();
+    expect(main().querySelector("h1")?.textContent).toBe("a10.md");
+    expect(main().querySelector(".document-path")?.textContent).toBe("guides/a10.md");
+    expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
+
+    expect(action("Collapse all").disabled).toBe(false);
+    action("Collapse all").click();
+    expect(row("a10.md")).toBeUndefined();
+    expect(row("guides")!.getAttribute("aria-expanded")).toBe("false");
+    action("Expand all").click();
+    expect(row("a10.md")).toBeDefined();
+
+    await unmount();
+  });
+
+  it("shows listing diagnostics and an empty folder", async () => {
+    const client = fakeClient({
+      rootGet: () => ({ root: ROOT, pickerAvailable: false }),
+      snapshot: () => ({
+        revision: 1,
+        entries: [],
+        nextCursor: null,
+        truncated: true,
+        diagnostics: [{ code: "markdown-artifacts.entry_limit", message: "Only the first 50000 entries are listed." }],
+      }),
+    });
+    const { unmount, panel } = setup(client);
+    await settle();
+
+    expect(panel().textContent).toContain("This folder has no files to read.");
+    expect(panel().querySelector(".files-diagnostics")?.textContent).toBe("Only the first 50000 entries are listed.");
+    await unmount();
+  });
+
+  it("explains a mapped folder that is missing now", async () => {
+    const client = fakeClient({
+      rootGet: () => ({ root: ROOT, pickerAvailable: false }),
+      snapshot: () => {
+        throw createPackageRequestError({
+          packageError: { code: "markdown-artifacts.root_unavailable", retryable: true },
+        });
+      },
+    });
+    const { unmount, main } = setup(client);
+    await settle();
+
+    expect(main().querySelector('[role="alert"]')?.textContent).toContain("missing or cannot be read");
     await unmount();
   });
 
@@ -99,15 +185,16 @@ describe("main view", () => {
     const openSettings = vi.fn();
     const withNavigation = setup(fakeClient(), { navigation: { openSettings } });
     await settle();
-    const button = withNavigation.root.querySelector<HTMLButtonElement>(".cloudless-panels__main button")!;
-    expect(button.textContent).toBe("Open Settings");
+    const button = [...withNavigation.main().querySelectorAll<HTMLButtonElement>("button")]
+      .find((candidate) => candidate.textContent === "Open Settings")!;
     button.click();
     expect(openSettings).toHaveBeenCalledTimes(1);
     await withNavigation.unmount();
 
     const without = setup(fakeClient());
     await settle();
-    expect(without.root.querySelector(".cloudless-panels__main button")).toBeNull();
+    const names = [...without.main().querySelectorAll("button")].map((candidate) => candidate.textContent);
+    expect(names).not.toContain("Open Settings");
     await without.unmount();
   });
 
@@ -119,12 +206,11 @@ describe("main view", () => {
         });
       },
     });
-    const { root, unmount } = setup(client);
+    const { unmount, main } = setup(client);
     await settle();
 
-    const alert = root.querySelector('.cloudless-panels__main [role="alert"]');
-    expect(alert?.textContent).toBe("markdown-artifacts.storage_failed");
-    expect(root.querySelector(".cloudless-panels__main h1")?.textContent).not.toBe("No folder mapped");
+    expect(main().querySelector('[role="alert"]')?.textContent).toBe("markdown-artifacts.storage_failed");
+    expect(main().querySelector("h1")).toBeNull();
 
     await unmount();
   });
@@ -150,7 +236,7 @@ describe("main view", () => {
     panel().querySelector<HTMLButtonElement>(".cloudless-panel-chevron")!.click();
     await unmount();
 
-    expect(saved).toEqual([{ layout: { files: { width: 260, collapsed: true } } }]);
+    expect(saved).toEqual([{ layout: { files: { width: 280, collapsed: true } } }]);
   });
 
   it("aborts the pending request and removes content and styles on unmount, idempotently", async () => {
@@ -167,25 +253,6 @@ describe("main view", () => {
     await unmount();
 
     expect(observed?.aborted).toBe(true);
-    expect(root.childElementCount).toBe(0);
-    expect(root.adoptedStyleSheets).toHaveLength(sheetsBefore);
-  });
-});
-
-describe("settings view", () => {
-  it("mounts the settings placeholder without the reader's panels or requests", async () => {
-    const client = fakeClient();
-    const { root, unmount, sheetsBefore } = setup(client, { view: "settings" });
-    await settle();
-
-    expect(root.querySelector("h1")?.textContent).toBe("Folder");
-    expect(root.textContent).toContain("No folder mapped");
-    expect(root.querySelector(".cloudless-panel-side")).toBeNull();
-    expect(client.calls).toEqual([]);
-    expect(root.adoptedStyleSheets).toHaveLength(sheetsBefore + 2);
-
-    await unmount();
-    await unmount();
     expect(root.childElementCount).toBe(0);
     expect(root.adoptedStyleSheets).toHaveLength(sheetsBefore);
   });

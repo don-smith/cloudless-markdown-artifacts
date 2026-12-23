@@ -3,9 +3,8 @@
 use std::path::Path;
 
 use cloudless_generated_package_backend::{
-    ASSET_READ, CHANGED, DOCUMENT_READ, MAX_LAYOUT_PANELS, MAX_REMEMBERED_DOCUMENTS, PICKER_CHOOSE,
-    ROOT_CLEAR, ROOT_GET, ROOT_NOT_SET, ROOT_SET, TREE_SNAPSHOT, UI_STATE_GET, UI_STATE_PUT,
-    UI_STATE_TOO_LARGE, router,
+    ASSET_READ, CHANGED, DOCUMENT_READ, MAX_LAYOUT_PANELS, MAX_REMEMBERED_DOCUMENTS, ROOT_CLEAR,
+    ROOT_GET, ROOT_NOT_SET, TREE_SNAPSHOT, UI_STATE_GET, UI_STATE_PUT, UI_STATE_TOO_LARGE, router,
 };
 use cloudless_package_sdk::testing::{Harness, HarnessBuilder, assert_router_matches_contract};
 
@@ -25,12 +24,9 @@ async fn start(directory: &Path) -> Harness {
         .await
 }
 
-/// Every reader request, with a payload its contract schema accepts.
+/// Every reader request that needs a mapped folder, with a payload its contract schema accepts.
 fn reader_requests() -> Vec<(&'static str, serde_json::Value)> {
     vec![
-        (ROOT_GET, empty()),
-        (ROOT_SET, serde_json::json!({ "path": "/tmp/notes" })),
-        (ROOT_CLEAR, empty()),
         (TREE_SNAPSHOT, empty()),
         (
             TREE_SNAPSHOT,
@@ -54,6 +50,10 @@ async fn every_reader_request_answers_root_not_set_until_a_folder_is_mapped() {
 
     harness.activate().await.unwrap();
 
+    let root = harness.request(ROOT_GET, empty()).await.unwrap();
+    assert_eq!(root["root"], serde_json::Value::Null);
+    assert_eq!(harness.request(ROOT_CLEAR, empty()).await.unwrap(), empty());
+
     for (operation, payload) in reader_requests() {
         let refused = harness.request(operation, payload).await.unwrap_err();
         assert_eq!(refused.code(), ROOT_NOT_SET, "{operation}");
@@ -70,33 +70,33 @@ async fn every_reader_request_answers_root_not_set_until_a_folder_is_mapped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_reader_subscription_ends_with_root_not_set_until_a_folder_is_mapped() {
+async fn the_changed_subscription_ends_with_root_not_set_until_a_folder_is_mapped() {
     let directory = tempfile::tempdir().unwrap();
     let mut harness = start(directory.path()).await;
     harness.activate().await.unwrap();
 
-    for operation in [PICKER_CHOOSE, CHANGED] {
-        let mut subscription = harness.subscribe(operation, empty()).await.unwrap();
-        let ended = subscription
-            .next_event()
-            .await
-            .expect("the subscription ends with a terminal error")
-            .unwrap_err();
-        assert_eq!(ended.code(), ROOT_NOT_SET, "{operation}");
-        assert!(!ended.retryable(), "{operation}");
-    }
+    let mut subscription = harness.subscribe(CHANGED, empty()).await.unwrap();
+    let ended = subscription
+        .next_event()
+        .await
+        .expect("the subscription ends with a terminal error")
+        .unwrap_err();
+    assert_eq!(ended.code(), ROOT_NOT_SET);
+    assert!(!ended.retryable());
 
     harness.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_is_written_to_the_data_directory() {
+async fn nothing_is_written_to_the_data_directory_until_a_folder_is_mapped() {
     let directory = tempfile::tempdir().unwrap();
     let mut harness = start(directory.path()).await;
     harness.activate().await.unwrap();
     for (operation, payload) in reader_requests() {
         let _ = harness.request(operation, payload).await;
     }
+    let _ = harness.request(ROOT_GET, empty()).await;
+    let _ = harness.request(ROOT_CLEAR, empty()).await;
     harness.shutdown().await.unwrap();
 
     let entries: Vec<_> = std::fs::read_dir(directory.path()).unwrap().collect();

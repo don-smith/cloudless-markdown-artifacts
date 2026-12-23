@@ -6,14 +6,30 @@
 //! The router owns the protocol. This file owns the product: what an operation means, what is
 //! stored, and which error code an author-visible failure carries.
 //!
-//! No folder can be mapped yet, so every reader operation answers [`ROOT_NOT_SET`]. The folder
-//! mapping, the index, reads and change events replace these answers one at a time.
+//! One folder can be mapped ([`root`]), read-only. Its index ([`index`]) is built by the first
+//! `tree.snapshot` after the folder is mapped and paged to the UI. Document and image reads, and
+//! change events, arrive in later phases: until then a read checks the root and the path and
+//! answers `not_found`, and `changed` stays open without events.
+
+pub mod index;
+pub mod paths;
+pub mod picker;
+pub mod picker_helper;
+pub mod root;
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use cloudless_package_sdk::{BackendError, Context, Empty, EventSubscription, Router};
+use cloudless_package_sdk::{
+    BackendError, Context, Empty, EventSubscription, Router, event_channel,
+};
 use serde::{Deserialize, Serialize};
+
+pub use index::{INVALID_CURSOR, REVISION_CHANGED};
+pub use paths::{NOT_FOUND, OUTSIDE_ROOT};
+pub use picker::{PICKER_BUSY, PICKER_FAILED, PICKER_UNAVAILABLE};
+pub use root::{ROOT_INVALID, ROOT_NOT_SET, ROOT_UNAVAILABLE, STORAGE_FAILED};
 
 /// Reads the mapped folder, if any, and whether a native folder chooser is available.
 pub const ROOT_GET: &str = "markdown-artifacts.root.get";
@@ -36,8 +52,6 @@ pub const UI_STATE_GET: &str = "markdown-artifacts.ui_state.get";
 /// Replaces the UI's remembered state.
 pub const UI_STATE_PUT: &str = "markdown-artifacts.ui_state.put";
 
-/// No folder is mapped. It is not retryable: the same request cannot succeed until one is.
-pub const ROOT_NOT_SET: &str = "markdown-artifacts.root_not_set";
 /// This Package's own error code for remembered UI state beyond its bounds.
 pub const UI_STATE_TOO_LARGE: &str = "markdown-artifacts.ui_state_too_large";
 /// The most panels one remembered layout holds (`panelLayout.maxProperties`).
@@ -83,9 +97,59 @@ impl UiState {
     }
 }
 
-/// What one activation holds: the UI's remembered state, shared by every handler.
+/// What the Package Data Directory says about the mapped folder.
+#[derive(Debug, Clone)]
+enum Mapping {
+    /// No folder is mapped.
+    Unset,
+    /// A folder is mapped.
+    Set(root::RootRecord),
+    /// `root.json` exists but cannot be used. It is left as it is until the person maps a
+    /// folder again or clears the mapping.
+    Invalid(root::Refusal),
+}
+
+/// What one activation holds, shared by every handler.
 pub struct State {
+    data_directory: PathBuf,
     ui_state: Mutex<Option<UiState>>,
+    mapping: Mutex<Mapping>,
+    catalog: Mutex<index::Catalog>,
+    /// Serializes writes to `root.json`, whose temporary file name is fixed.
+    writes: tokio::sync::Mutex<()>,
+    /// Serializes walks, so concurrent first snapshots walk the folder once.
+    walks: tokio::sync::Mutex<()>,
+    picker: picker::Picker,
+}
+
+impl State {
+    fn mapping(&self) -> Mapping {
+        self.mapping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_mapping(&self, mapping: Mapping) {
+        *self.mapping.lock().unwrap_or_else(PoisonError::into_inner) = mapping;
+        self.catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
+    }
+
+    /// The mapped folder's record, or the error a reader operation answers without one.
+    fn record(&self) -> Result<root::RootRecord, BackendError> {
+        match self.mapping() {
+            Mapping::Set(record) => Ok(record),
+            Mapping::Unset => Err(root::root_not_set()),
+            Mapping::Invalid(refusal) => Err(refusal.error()),
+        }
+    }
+
+    fn catalog(&self) -> std::sync::MutexGuard<'_, index::Catalog> {
+        self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,16 +163,42 @@ struct UiStateResponse {
     state: Option<UiState>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "read once the folder mapping exists")]
-struct RootSetRequest {
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RootView {
+    root_id: String,
     path: String,
+}
+
+impl From<root::RootRecord> for RootView {
+    fn from(record: root::RootRecord) -> Self {
+        Self {
+            root_id: record.root_id,
+            path: record.path,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RootGetResponse {
+    root: Option<RootView>,
+    picker_available: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "read once the index exists")]
+struct RootSetRequest {
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RootSetResponse {
+    root: RootView,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TreeSnapshotRequest {
     revision: Option<u64>,
     cursor: Option<String>,
@@ -116,53 +206,209 @@ struct TreeSnapshotRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "read once document reads exist")]
 struct DocumentReadRequest {
     path: String,
+    #[expect(dead_code, reason = "read once document reads exist")]
     offset: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "read once image reads exist")]
 struct AssetReadRequest {
     path: String,
 }
 
-/// No folder is mapped.
-fn root_not_set() -> BackendError {
-    BackendError::new(ROOT_NOT_SET, false, serde_json::json!({}))
+async fn root_get(context: Context<State>, _: Empty) -> Result<RootGetResponse, BackendError> {
+    let root = match context.state().mapping() {
+        Mapping::Unset => None,
+        Mapping::Set(record) => Some(record.into()),
+        Mapping::Invalid(refusal) => return Err(refusal.error()),
+    };
+    Ok(RootGetResponse {
+        root,
+        picker_available: picker::available(),
+    })
 }
 
-/// A reader request that cannot answer before a folder is mapped.
-async fn unmapped<Request>(_: Context<State>, _: Request) -> Result<Empty, BackendError> {
-    Err(root_not_set())
+async fn root_set(
+    context: Context<State>,
+    request: RootSetRequest,
+) -> Result<RootSetResponse, BackendError> {
+    let state = context.state().clone();
+    let _write = state.writes.lock().await;
+    let previous = match state.mapping() {
+        Mapping::Set(record) => Some(record),
+        _ => None,
+    };
+    let data_directory = state.data_directory.clone();
+    let record = context
+        .blocking(move |_| {
+            let canonical =
+                root::check_root(&request.path, &data_directory).map_err(root::Refusal::error)?;
+            let path = canonical
+                .to_str()
+                .ok_or_else(|| root::Refusal::NotUtf8.error())?;
+            // Mapping the same folder again keeps its id.
+            let record = match previous {
+                Some(previous) if previous.path == path => previous,
+                _ => root::RootRecord::new(path.to_owned())?,
+            };
+            root::store(&data_directory, &record)?;
+            Ok(record)
+        })
+        .await?;
+    state.set_mapping(Mapping::Set(record.clone()));
+    Ok(RootSetResponse {
+        root: record.into(),
+    })
 }
 
-/// A reader subscription that cannot open before a folder is mapped.
-async fn unmapped_subscription(
-    _: Context<State>,
+async fn root_clear(context: Context<State>, _: Empty) -> Result<Empty, BackendError> {
+    let state = context.state().clone();
+    let _write = state.writes.lock().await;
+    let data_directory = state.data_directory.clone();
+    context
+        .blocking(move |_| root::remove(&data_directory))
+        .await?;
+    state.set_mapping(Mapping::Unset);
+    Ok(Empty {})
+}
+
+/// The current listing, walking the folder first when none has been built for this root.
+async fn listing(context: &Context<State>) -> Result<(u64, Arc<index::Listing>), BackendError> {
+    let state = context.state().clone();
+    let record = state.record()?;
+    if let Some(current) = state.catalog().current() {
+        return Ok(current);
+    }
+    let _walk = state.walks.lock().await;
+    if let Some(current) = state.catalog().current() {
+        return Ok(current);
+    }
+    let generation = state.catalog().generation();
+    let listing = context
+        .blocking(move |cancel| {
+            let root = root::open(&record)?;
+            index::scan(&root, index::MAX_ENTRIES, cancel)
+        })
+        .await?;
+    // The root changed during the walk: the caller starts again against the new one.
+    let committed = state.catalog().commit(generation, listing);
+    committed.ok_or_else(|| BackendError::new(REVISION_CHANGED, true, serde_json::json!({})))
+}
+
+async fn tree_snapshot(
+    context: Context<State>,
+    request: TreeSnapshotRequest,
+) -> Result<index::SnapshotPage, BackendError> {
+    let (revision, listing) = if request.cursor.is_some() {
+        // A later page pages the listing the cursor was issued for, or none at all.
+        context.state().record()?;
+        context
+            .state()
+            .catalog()
+            .current()
+            .ok_or_else(|| BackendError::new(REVISION_CHANGED, true, serde_json::json!({})))?
+    } else {
+        listing(&context).await?
+    };
+    index::snapshot_page(
+        &listing,
+        revision,
+        request.revision,
+        request.cursor.as_deref(),
+        index::PAGE_BUDGET_BYTES,
+    )
+}
+
+/// Resolves `path` under the mapped folder. Blocking work runs off the runtime.
+async fn resolve(context: &Context<State>, path: String) -> Result<PathBuf, BackendError> {
+    let record = context.state().record()?;
+    paths::check_relative(&path).map_err(paths::PathRefusal::error)?;
+    context
+        .blocking(move |_| {
+            let root = root::open(&record)?;
+            paths::resolve(&root, &path).map_err(paths::ResolveError::error)
+        })
+        .await
+}
+
+/// Checks the root and the path. Reading arrives with the reader, so a path that resolves is
+/// still `not_found` here.
+async fn not_yet_readable(context: &Context<State>, path: String) -> Result<Empty, BackendError> {
+    resolve(context, path).await?;
+    Err(paths::ResolveError::NotFound.error())
+}
+
+async fn document_read(
+    context: Context<State>,
+    request: DocumentReadRequest,
+) -> Result<Empty, BackendError> {
+    not_yet_readable(&context, request.path).await
+}
+
+async fn asset_read(
+    context: Context<State>,
+    request: AssetReadRequest,
+) -> Result<Empty, BackendError> {
+    not_yet_readable(&context, request.path).await
+}
+
+async fn picker_choose(
+    context: Context<State>,
     _: Empty,
 ) -> Result<EventSubscription, BackendError> {
-    Err(root_not_set())
+    let executable = std::env::current_exe()
+        .map_err(|_| BackendError::new(PICKER_FAILED, true, serde_json::json!({})))?;
+    context.state().picker.choose(executable)
+}
+
+/// Change events arrive with the watcher. Until then the stream stays open and quiet.
+async fn changed(context: Context<State>, _: Empty) -> Result<EventSubscription, BackendError> {
+    context.state().record()?;
+    let (sender, subscription) = event_channel(1);
+    tokio::spawn(async move { sender.closed().await });
+    Ok(subscription)
+}
+
+async fn activate(
+    data_directory: &Path,
+    cancel: &cloudless_package_sdk::CancellationToken,
+) -> Result<State, BackendError> {
+    let directory = data_directory.to_owned();
+    let mapping = cloudless_package_sdk::blocking(cancel, move |_| {
+        Ok(match root::load(&directory) {
+            Ok(None) => Mapping::Unset,
+            Ok(Some(record)) => Mapping::Set(record),
+            Err(refusal) => Mapping::Invalid(refusal),
+        })
+    })
+    .await?;
+    Ok(State {
+        data_directory: data_directory.to_owned(),
+        ui_state: Mutex::new(None),
+        mapping: Mutex::new(mapping),
+        catalog: Mutex::new(index::Catalog::default()),
+        writes: tokio::sync::Mutex::new(()),
+        walks: tokio::sync::Mutex::new(()),
+        picker: picker::Picker::default(),
+    })
 }
 
 /// The Package Backend.
 #[must_use]
 pub fn router() -> Router<State> {
-    Router::new(|_activation| async move {
-        Ok(State {
-            ui_state: Mutex::new(None),
-        })
+    Router::new(|activation| async move {
+        activate(activation.data_directory(), activation.cancellation()).await
     })
-    .request(ROOT_GET, unmapped::<Empty>)
-    .request(ROOT_SET, unmapped::<RootSetRequest>)
-    .request(ROOT_CLEAR, unmapped::<Empty>)
-    .request(TREE_SNAPSHOT, unmapped::<TreeSnapshotRequest>)
-    .request(DOCUMENT_READ, unmapped::<DocumentReadRequest>)
-    .request(ASSET_READ, unmapped::<AssetReadRequest>)
-    .subscription(PICKER_CHOOSE, unmapped_subscription)
-    .subscription(CHANGED, unmapped_subscription)
+    .request(ROOT_GET, root_get)
+    .request(ROOT_SET, root_set)
+    .request(ROOT_CLEAR, root_clear)
+    .request(TREE_SNAPSHOT, tree_snapshot)
+    .request(DOCUMENT_READ, document_read)
+    .request(ASSET_READ, asset_read)
+    .subscription(PICKER_CHOOSE, picker_choose)
+    .subscription(CHANGED, changed)
     .request(
         UI_STATE_GET,
         |context: Context<State>, _: Empty| async move {

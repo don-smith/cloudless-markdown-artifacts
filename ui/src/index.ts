@@ -12,13 +12,20 @@ import {
 } from "@cloudless/package-ui-sdk";
 
 import type { PackageContract, Root, UiState } from "./contract.generated";
-import { mountSettings } from "./settings";
+import { createFolderForm, describeRefusal, mountSettings, type FolderForm } from "./settings";
+import {
+  createFolderMapping,
+  createReaderSource,
+  ROOT_INVALID,
+  ROOT_NOT_SET,
+  ROOT_UNAVAILABLE,
+  type ReaderTree,
+} from "./source";
 import { PACKAGE_STYLES } from "./styles";
+import { createTreeView } from "./tree-view";
 
 /** The largest remembered UI state this UI sends, in compact JSON bytes. */
 export const UI_STATE_MAX_BYTES = 16_384;
-
-const ROOT_NOT_SET = "markdown-artifacts.root_not_set";
 
 /**
  * Mounts the Package UI: the Files panel beside the main view, or the settings view.
@@ -31,14 +38,19 @@ export function mount(context: PackageMountContext): PackageUnmount {
   if (context.view === "settings") return mountSettings(context);
 
   const client = typedPackageClient<PackageContract>(context.client);
+  const source = createReaderSource(context.client);
+  const mapping = createFolderMapping(context.client);
   const cleanupKit = installPackageUiKit(context.root);
   const cleanupStyles = adoptPackageStyles(context.root, PACKAGE_STYLES);
 
   const files = document.createElement("div");
-  files.className = "files";
-  const filesHint = document.createElement("p");
-  filesHint.className = "cloudless-help";
-  files.append(filesHint);
+  files.className = "files cloudless-stack";
+  const filesStatus = document.createElement("p");
+  filesStatus.className = "cloudless-help files-status";
+  const diagnostics = document.createElement("ul");
+  diagnostics.className = "files-diagnostics";
+  diagnostics.setAttribute("aria-label", "Listing notes");
+  diagnostics.hidden = true;
 
   const view = document.createElement("section");
   view.className = "reader cloudless-stack";
@@ -46,6 +58,29 @@ export function mount(context: PackageMountContext): PackageUnmount {
   loading.className = "cloudless-help";
   loading.textContent = "Loading…";
   view.append(loading);
+
+  let selected: string | undefined;
+  const treeView = createTreeView({
+    onSelect: (path) => {
+      selected = path;
+      treeView.setSelected(path);
+      showDocument(path);
+    },
+  });
+  treeView.element.hidden = true;
+  files.append(filesStatus, diagnostics, treeView.element);
+
+  const action = (label: string, run: () => void): HTMLButtonElement => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "cloudless-control cloudless-control--secondary files-action";
+    button.textContent = label;
+    button.disabled = true;
+    button.addEventListener("click", run);
+    return button;
+  };
+  const expandAll = action("Expand all", () => treeView.expandAll());
+  const collapseAll = action("Collapse all", () => treeView.collapseAll());
 
   const remembered = createRememberedState<UiState>({
     load: async () => (await client.request("markdown-artifacts.ui_state.get", {})).state,
@@ -56,7 +91,15 @@ export function mount(context: PackageMountContext): PackageUnmount {
   let layoutChanged = false;
   const layout = createPanelLayout({
     root: context.root,
-    left: [{ id: "files", title: "Files", content: files, defaultWidth: 260, minWidth: 180, maxWidth: 480 }],
+    left: [{
+      id: "files",
+      title: "Files",
+      content: files,
+      defaultWidth: 280,
+      minWidth: 180,
+      maxWidth: 520,
+      actions: [expandAll, collapseAll],
+    }],
     main: view,
     onChange: (state) => {
       layoutChanged = true;
@@ -66,59 +109,131 @@ export function mount(context: PackageMountContext): PackageUnmount {
 
   const pending = new AbortController();
   let unmounted = false;
+  let prompt: FolderForm | undefined;
 
-  const showEmpty = (): void => {
-    filesHint.textContent = "No folder mapped.";
-    const heading = document.createElement("h1");
-    heading.textContent = "No folder mapped";
-    const explanation = document.createElement("p");
-    explanation.textContent = "Map a folder on this computer in Settings to read its Markdown files.";
-    view.replaceChildren(heading, explanation);
+  const heading = (text: string): HTMLHeadingElement => {
+    const element = document.createElement("h1");
+    element.textContent = text;
+    return element;
+  };
+  const paragraph = (text: string, className?: string): HTMLParagraphElement => {
+    const element = document.createElement("p");
+    element.textContent = text;
+    if (className !== undefined) element.className = className;
+    return element;
+  };
+  const setTreeShown = (shown: boolean): void => {
+    treeView.element.hidden = !shown;
+    expandAll.disabled = !shown;
+    collapseAll.disabled = !shown;
+  };
+
+  /** The first-run prompt: no folder is mapped yet. */
+  const showFirstRun = (pickerAvailable: boolean): void => {
+    setTreeShown(false);
+    diagnostics.hidden = true;
+    filesStatus.textContent = "No folder mapped.";
+    prompt?.dispose();
+    prompt = createFolderForm({
+      mapping,
+      pickerAvailable,
+      onMapped: (root) => {
+        prompt?.dispose();
+        prompt = undefined;
+        showRoot(root);
+      },
+    });
+    view.replaceChildren(
+      heading("Choose a folder to read"),
+      paragraph("Markdown Artifacts lists a folder on this computer and reads its Markdown files. It never changes the folder."),
+      prompt.element,
+    );
     const navigation = context.navigation;
     if (navigation !== undefined) {
       const open = document.createElement("button");
       open.type = "button";
-      open.className = "cloudless-control cloudless-control--primary";
+      open.className = "cloudless-control cloudless-control--secondary";
       open.textContent = "Open Settings";
       open.addEventListener("click", () => navigation.openSettings());
       view.append(open);
     }
   };
 
-  const showRoot = (root: Root): void => {
-    filesHint.textContent = root.path;
-    const heading = document.createElement("h1");
-    heading.textContent = context.package.displayName;
-    const location = document.createElement("p");
-    location.textContent = `Reading ${root.path}`;
-    view.replaceChildren(heading, location);
+  const showAlert = (message: string): void => {
+    setTreeShown(false);
+    filesStatus.textContent = "";
+    const alert = paragraph(message, "error");
+    alert.setAttribute("role", "alert");
+    view.replaceChildren(alert);
   };
 
   const fail = (error: unknown): void => {
     if (unmounted || isAbortError(error)) return;
-    if (packageErrorCode(error) === ROOT_NOT_SET) {
-      showEmpty();
+    const code = packageErrorCode(error);
+    if (code === ROOT_NOT_SET) {
+      void loadRoot();
       return;
     }
-    const alert = document.createElement("p");
-    alert.className = "error";
-    alert.setAttribute("role", "alert");
-    alert.textContent = describePackageError(error);
-    view.replaceChildren(alert);
+    if (code === ROOT_UNAVAILABLE) {
+      showAlert("The mapped folder is missing or cannot be read. Reconnect it, or map another folder in Settings.");
+      return;
+    }
+    if (code === ROOT_INVALID) {
+      showAlert(describeRefusal(error));
+      return;
+    }
+    showAlert(describePackageError(error));
   };
+
+  const showDiagnostics = (tree: ReaderTree): void => {
+    diagnostics.replaceChildren(
+      ...tree.diagnostics.map((diagnostic) => {
+        const item = document.createElement("li");
+        item.className = "cloudless-help";
+        item.textContent = diagnostic.message ?? diagnostic.code;
+        return item;
+      }),
+    );
+    diagnostics.hidden = tree.diagnostics.length === 0;
+  };
+
+  function showDocument(path: string): void {
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    view.replaceChildren(heading(name), paragraph(path, "cloudless-help document-path"));
+  }
+
+  function showRoot(root: Root): void {
+    filesStatus.textContent = "Loading files…";
+    view.replaceChildren(heading(root.path.slice(root.path.lastIndexOf("/") + 1) || root.path), paragraph(root.path, "cloudless-help"));
+    void source
+      .tree(pending.signal)
+      .then((tree) => {
+        if (unmounted) return;
+        filesStatus.textContent = tree.nodes.length === 0 ? "This folder has no files to read." : "";
+        treeView.setTree(tree.nodes);
+        if (selected !== undefined) treeView.setSelected(selected);
+        setTreeShown(tree.nodes.length > 0);
+        showDiagnostics(tree);
+        if (selected === undefined) view.append(paragraph("Select a file to read it."));
+      })
+      .catch(fail);
+  }
+
+  async function loadRoot(): Promise<void> {
+    try {
+      const state = await mapping.get(pending.signal);
+      if (unmounted) return;
+      if (state.root === null) showFirstRun(state.pickerAvailable);
+      else showRoot(state.root);
+    } catch (error) {
+      fail(error);
+    }
+  }
 
   void remembered.load().then((state) => {
     if (!unmounted && !layoutChanged && state?.layout !== undefined) layout.restore(state.layout);
   });
-
-  void client
-    .request("markdown-artifacts.root.get", {}, { signal: pending.signal })
-    .then((response) => {
-      if (unmounted) return;
-      if (response.root === null) showEmpty();
-      else showRoot(response.root);
-    })
-    .catch(fail);
+  void loadRoot();
 
   return async () => {
     if (unmounted) return;
@@ -126,6 +241,8 @@ export function mount(context: PackageMountContext): PackageUnmount {
     pending.abort();
     // Send a pending layout change before the mount goes away, so a Package switch keeps it.
     const saved = remembered.close();
+    prompt?.dispose();
+    treeView.dispose();
     layout.dispose();
     cleanupStyles();
     cleanupKit();
