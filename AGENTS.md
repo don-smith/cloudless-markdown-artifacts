@@ -33,7 +33,7 @@ Package UI
 
 `ui-contract.json` defines the requests that may cross this path. Treat it as the shared boundary between the UI and Backend. Change the contract before implementing a new request on either side.
 
-The contract declares the reader's operations: `root.get`, `root.set`, `root.clear`, `tree.snapshot`, `document.read` and `asset.read`, the subscriptions `picker.choose` and `changed`, and `ui_state.get` and `ui_state.put` for remembered UI state, all under `markdown-artifacts.`. One read-only folder is mapped with the native folder chooser (`picker.choose`) or a typed path, and stored as `root.json` (`schemaVersion: 1`) in the Package Data Directory; that is the only persisted record. `tree.snapshot` pages a `.gitignore`-aware index of the folder. `document.read` and `asset.read` check the root and the path, and answer `markdown-artifacts.not_found` until the reader exists; `changed` stays open without events until the watcher exists. The Package never writes to the mapped folder. The Package has one bundled ESM UI entrypoint with a main view and a `settings` view, one UI contract, no UI assets, and no Semantic Capabilities. The source manifest declares Backends for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`; each build assembles only the native one.
+The contract declares the reader's operations: `root.get`, `root.set`, `root.clear`, `tree.snapshot`, `document.read` and `asset.read`, the subscriptions `picker.choose` and `changed`, and `ui_state.get` and `ui_state.put` for remembered UI state, all under `markdown-artifacts.`. One read-only folder is mapped with the native folder chooser (`picker.choose`) or a typed path, and stored as `root.json` (`schemaVersion: 1`) in the Package Data Directory; that is the only persisted record. `tree.snapshot` pages a `.gitignore`-aware index of the folder. `document.read` returns a text file in UTF-8 chunks of at most 192 KiB, up to 10 MiB, and `asset.read` returns a listed image of at most 180,000 bytes as a `data:` URL; both refuse paths outside the mapped folder. Collapsed headings and the front-matter disclosure are remembered in activation memory through `ui_state`. `changed` stays open without events until the watcher exists. The Package never writes to the mapped folder. The Package has one bundled ESM UI entrypoint with a main view and a `settings` view, one UI contract, no UI assets, and no Semantic Capabilities. The source manifest declares Backends for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`; each build assembles only the native one.
 
 ## Project map
 
@@ -45,6 +45,7 @@ The contract declares the reader's operations: `root.get`, `root.set`, `root.cle
 | `backend/src/root.rs` | Checks the mapped folder and reads and writes `root.json`. |
 | `backend/src/paths.rs` | Checks relative paths and resolves them under the canonical root. |
 | `backend/src/index.rs` | Walks, classifies and orders the folder, tracks the listing revision, and pages `tree.snapshot`. |
+| `backend/src/read.rs` | Reads text files in UTF-8 chunks and listed images as `data:` URLs, with the size and encoding checks. |
 | `backend/src/picker.rs`, `picker_helper.rs` | The native folder chooser in a helper child process, lifted from Skill Sets. |
 | `backend/src/main.rs` | Runs the folder chooser helper for `--markdown-artifacts-picker`, otherwise starts the Backend through the vendored SDK. Keep it thin. |
 | `backend/tests/` | Exercises Backend behavior through the SDK test harness, with no protocol frames. |
@@ -52,8 +53,12 @@ The contract declares the reader's operations: `root.get`, `root.set`, `root.cle
 | `ui/src/source.ts` | `ReaderSource`, the only data seam for rendering, and `FolderMapping`, both over the `PackageClient`. |
 | `ui/src/settings.ts` | The settings view and the folder form it shares with the first-run prompt. |
 | `ui/src/tree-view.ts` | The Files tree: ARIA tree keys, filter, Expand all and Collapse all. |
-| `ui/src/reader/` | Pure modules copied from MD Here, each with a provenance header. |
-| `ui/src/styles.ts` | Holds this Package's CSS, adopted into the mount and removed on unmount. |
+| `ui/src/reader-view.ts` | The reader: rendered Markdown with sections and front matter, plain text, images, and read failures. |
+| `ui/src/reader-memory.ts` | Collapsed headings and the front-matter disclosure, bounded for `ui_state`. |
+| `ui/src/highlight.ts`, `diagrams.ts` | Shiki code highlighting and Mermaid diagrams under the frame's `style-src`. |
+| `ui/src/reader/` | Pure modules copied from MD Here, each with a provenance header: the Markdown renderer, sanitizer, front matter, sections and link resolver. |
+| `ui/src/testing/` | Test-only helpers: the `style-src` emulator, a Mermaid stand-in, and the setup that sanitizes with DOMPurify over jsdom. |
+| `ui/src/styles.ts`, `ui/src/styles/` | Hold this Package's CSS, adopted into the mount and removed on unmount. |
 | `ui/src/contract.generated.ts` | Generated request and response types. Regenerate it; never edit it. |
 | `ui/src/index.test.ts` | Exercises UI behavior with the UI SDK's fake Package client. |
 | `scripts/targets.mjs` | Selects the native Backend target and refuses any other. |

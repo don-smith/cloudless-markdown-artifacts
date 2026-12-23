@@ -20,6 +20,7 @@ export const REVISION_CHANGED = "markdown-artifacts.revision_changed";
 export const ROOT_NOT_SET = "markdown-artifacts.root_not_set";
 export const ROOT_INVALID = "markdown-artifacts.root_invalid";
 export const ROOT_UNAVAILABLE = "markdown-artifacts.root_unavailable";
+export const INVALID_OFFSET = "markdown-artifacts.invalid_offset";
 
 /** A listed file's kind. */
 export type DocumentKind = Exclude<EntryKind, "folder">;
@@ -131,7 +132,14 @@ export function createReaderSource(packageClient: PackageClient): ReaderSource {
     const chunks = [first.text];
     let next = first.nextOffset;
     while (next !== null) {
-      const chunk = await client.request("markdown-artifacts.document.read", { path, offset: next }, options(signal));
+      let chunk;
+      try {
+        chunk = await client.request("markdown-artifacts.document.read", { path, offset: next }, options(signal));
+      } catch (error) {
+        // The file shrank, or changed so the offset now falls inside a character.
+        if (packageErrorCode(error) === INVALID_OFFSET) return null;
+        throw error;
+      }
       // The file changed between chunks.
       if (chunk.size !== first.size || chunk.mtime !== first.mtime) return null;
       chunks.push(chunk.text);

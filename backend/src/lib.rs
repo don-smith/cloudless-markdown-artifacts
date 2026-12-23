@@ -7,14 +7,15 @@
 //! stored, and which error code an author-visible failure carries.
 //!
 //! One folder can be mapped ([`root`]), read-only. Its index ([`index`]) is built by the first
-//! `tree.snapshot` after the folder is mapped and paged to the UI. Document and image reads, and
-//! change events, arrive in later phases: until then a read checks the root and the path and
-//! answers `not_found`, and `changed` stays open without events.
+//! `tree.snapshot` after the folder is mapped and paged to the UI. Text files are read in chunks
+//! and listed images whole ([`read`]). Change events arrive with the watcher: until then `changed`
+//! stays open without events.
 
 pub mod index;
 pub mod paths;
 pub mod picker;
 pub mod picker_helper;
+pub mod read;
 pub mod root;
 
 use std::collections::BTreeMap;
@@ -29,6 +30,7 @@ use serde::{Deserialize, Serialize};
 pub use index::{INVALID_CURSOR, REVISION_CHANGED};
 pub use paths::{NOT_FOUND, OUTSIDE_ROOT};
 pub use picker::{PICKER_BUSY, PICKER_FAILED, PICKER_UNAVAILABLE};
+pub use read::{INVALID_OFFSET, NOT_TEXT, TOO_LARGE};
 pub use root::{ROOT_INVALID, ROOT_NOT_SET, ROOT_UNAVAILABLE, STORAGE_FAILED};
 
 /// Reads the mapped folder, if any, and whether a native folder chooser is available.
@@ -208,7 +210,6 @@ struct TreeSnapshotRequest {
 #[serde(deny_unknown_fields)]
 struct DocumentReadRequest {
     path: String,
-    #[expect(dead_code, reason = "read once document reads exist")]
     offset: u64,
 }
 
@@ -333,25 +334,39 @@ async fn resolve(context: &Context<State>, path: String) -> Result<PathBuf, Back
         .await
 }
 
-/// Checks the root and the path. Reading arrives with the reader, so a path that resolves is
-/// still `not_found` here.
-async fn not_yet_readable(context: &Context<State>, path: String) -> Result<Empty, BackendError> {
-    resolve(context, path).await?;
-    Err(paths::ResolveError::NotFound.error())
-}
-
 async fn document_read(
     context: Context<State>,
     request: DocumentReadRequest,
-) -> Result<Empty, BackendError> {
-    not_yet_readable(&context, request.path).await
+) -> Result<read::Chunk, BackendError> {
+    let record = context.state().record()?;
+    paths::check_relative(&request.path).map_err(paths::PathRefusal::error)?;
+    context
+        .blocking(move |cancel| {
+            let root = root::open(&record)?;
+            let file = paths::resolve(&root, &request.path).map_err(paths::ResolveError::error)?;
+            read::document(&file, request.offset, cancel)
+        })
+        .await
 }
 
+/// Reads an image the index lists. Any other file, listed or not, is `not_found`, so a document
+/// cannot be read through this operation.
 async fn asset_read(
     context: Context<State>,
     request: AssetReadRequest,
-) -> Result<Empty, BackendError> {
-    not_yet_readable(&context, request.path).await
+) -> Result<read::Image, BackendError> {
+    let file = resolve(&context, request.path.clone()).await?;
+    let (_, listing) = listing(&context).await?;
+    let listed = listing
+        .files
+        .get(&request.path)
+        .is_some_and(|meta| meta.kind == index::Kind::Image);
+    if !listed {
+        return Err(paths::ResolveError::NotFound.error());
+    }
+    context
+        .blocking(move |cancel| read::image(&file, cancel))
+        .await
 }
 
 async fn picker_choose(

@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 
 export default defineConfig({
@@ -12,5 +13,8 @@ export default defineConfig({
       // Library mode keeps whitespace by default; minifying it keeps the entrypoint under 5 MiB.
       output: { codeSplitting: false, minify: true },
     },
+  },
+  test: {
+    setupFiles: ["src/testing/setup.ts"],
   },
 });

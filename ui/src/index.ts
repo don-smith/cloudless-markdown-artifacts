@@ -12,6 +12,8 @@ import {
 } from "@cloudless/package-ui-sdk";
 
 import type { PackageContract, Root, UiState } from "./contract.generated";
+import { ReaderMemory } from "./reader-memory";
+import { createReaderView } from "./reader-view";
 import { createFolderForm, describeRefusal, mountSettings, type FolderForm } from "./settings";
 import {
   createFolderMapping,
@@ -19,20 +21,35 @@ import {
   ROOT_INVALID,
   ROOT_NOT_SET,
   ROOT_UNAVAILABLE,
+  type DocumentKind,
   type ReaderTree,
+  type TreeNode,
 } from "./source";
 import { PACKAGE_STYLES } from "./styles";
+import { CODE_STYLES } from "./styles/code";
+import { DIAGRAM_STYLES } from "./styles/diagrams";
+import { READER_STYLES } from "./styles/reader";
 import { createTreeView } from "./tree-view";
 
 /** The largest remembered UI state this UI sends, in compact JSON bytes. */
 export const UI_STATE_MAX_BYTES = 16_384;
 
+/** Every listed file's kind, by path. */
+function fileKinds(nodes: readonly TreeNode[], into = new Map<string, DocumentKind>()): Map<string, DocumentKind> {
+  for (const node of nodes) {
+    if (node.kind === "folder") fileKinds(node.children, into);
+    else into.set(node.path, node.documentKind);
+  }
+  return into;
+}
+
 /**
- * Mounts the Package UI: the Files panel beside the main view, or the settings view.
+ * Mounts the Package UI: the Files panel beside the reader, or the settings view.
  *
  * It returns its unmount synchronously, before the first request answers, so the Shell can take
- * the mount down while a request is still in flight. The panel layout is remembered in the
- * Backend's memory through `markdown-artifacts.ui_state.*`, so it survives a Package switch.
+ * the mount down while a request is still in flight. The panel layout, collapsed headings and the
+ * front-matter disclosure are remembered in the Backend's memory through
+ * `markdown-artifacts.ui_state.*`, so they survive a Package switch.
  */
 export function mount(context: PackageMountContext): PackageUnmount {
   if (context.view === "settings") return mountSettings(context);
@@ -41,7 +58,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
   const source = createReaderSource(context.client);
   const mapping = createFolderMapping(context.client);
   const cleanupKit = installPackageUiKit(context.root);
-  const cleanupStyles = adoptPackageStyles(context.root, PACKAGE_STYLES);
+  const cleanupStyles = adoptPackageStyles(context.root, PACKAGE_STYLES + CODE_STYLES + DIAGRAM_STYLES + READER_STYLES);
 
   const files = document.createElement("div");
   files.className = "files cloudless-stack";
@@ -60,13 +77,14 @@ export function mount(context: PackageMountContext): PackageUnmount {
   view.append(loading);
 
   let selected: string | undefined;
-  const treeView = createTreeView({
-    onSelect: (path) => {
-      selected = path;
-      treeView.setSelected(path);
-      showDocument(path);
-    },
-  });
+  /** The listed files of the current tree. */
+  let kinds = new Map<string, DocumentKind>();
+  const select = (path: string, fragment?: string): void => {
+    selected = path;
+    treeView.setSelected(path);
+    showDocument(path, fragment);
+  };
+  const treeView = createTreeView({ onSelect: (path) => select(path) });
   treeView.element.hidden = true;
   files.append(filesStatus, diagnostics, treeView.element);
 
@@ -89,6 +107,18 @@ export function mount(context: PackageMountContext): PackageUnmount {
   });
   // A layout the person changed before the remembered one arrived wins over it.
   let layoutChanged = false;
+  let layoutState: UiState["layout"];
+  const save = (): void => {
+    remembered.update(memory.state(layoutState, UI_STATE_MAX_BYTES));
+  };
+  const memory = new ReaderMemory(save);
+  const reader = createReaderView({
+    source,
+    memory,
+    lookup: (path) => kinds.get(path),
+    onOpenLink: (path, fragment) => select(path, fragment),
+    onInternalLink: (href) => context.links?.follow(href),
+  });
   const layout = createPanelLayout({
     root: context.root,
     left: [{
@@ -103,7 +133,8 @@ export function mount(context: PackageMountContext): PackageUnmount {
     main: view,
     onChange: (state) => {
       layoutChanged = true;
-      remembered.update({ layout: state });
+      layoutState = state;
+      save();
     },
   });
 
@@ -197,9 +228,11 @@ export function mount(context: PackageMountContext): PackageUnmount {
     diagnostics.hidden = tree.diagnostics.length === 0;
   };
 
-  function showDocument(path: string): void {
-    const name = path.slice(path.lastIndexOf("/") + 1);
-    view.replaceChildren(heading(name), paragraph(path, "cloudless-help document-path"));
+  function showDocument(path: string, fragment?: string): void {
+    const kind = kinds.get(path);
+    if (kind === undefined) return;
+    if (reader.element.parentElement !== view) view.replaceChildren(reader.element);
+    void reader.open(path, kind, fragment === undefined ? {} : { fragment });
   }
 
   function showRoot(root: Root): void {
@@ -210,6 +243,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
       .then((tree) => {
         if (unmounted) return;
         filesStatus.textContent = tree.nodes.length === 0 ? "This folder has no files to read." : "";
+        kinds = fileKinds(tree.nodes);
         treeView.setTree(tree.nodes);
         if (selected !== undefined) treeView.setSelected(selected);
         setTreeShown(tree.nodes.length > 0);
@@ -231,7 +265,13 @@ export function mount(context: PackageMountContext): PackageUnmount {
   }
 
   void remembered.load().then((state) => {
-    if (!unmounted && !layoutChanged && state?.layout !== undefined) layout.restore(state.layout);
+    if (unmounted) return;
+    if (!layoutChanged && state?.layout !== undefined) {
+      layoutState = state.layout;
+      layout.restore(state.layout);
+    }
+    memory.restore(state);
+    reader.applyMemory();
   });
   void loadRoot();
 
@@ -242,6 +282,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
     // Send a pending layout change before the mount goes away, so a Package switch keeps it.
     const saved = remembered.close();
     prompt?.dispose();
+    reader.dispose();
     treeView.dispose();
     layout.dispose();
     cleanupStyles();

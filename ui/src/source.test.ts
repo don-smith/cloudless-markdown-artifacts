@@ -171,6 +171,51 @@ describe("ReaderSource.read", () => {
       mtime: 7,
     });
   });
+
+  it("starts again from the first chunk when the file changes between chunks", async () => {
+    let reads = 0;
+    const fake = createFakePackageClient({
+      contract: uiContract,
+      requests: {
+        "markdown-artifacts.document.read": (payload) => {
+          reads += 1;
+          const { offset } = payload as { offset: number };
+          // The first pass's second chunk finds the file shorter than its offset.
+          if (reads === 2) {
+            throw createPackageRequestError({
+              packageError: { code: "markdown-artifacts.invalid_offset", retryable: false },
+            });
+          }
+          return offset === 0
+            ? { text: "new ", size: 8, mtime: 9, nextOffset: 4 }
+            : { text: "text", size: 8, mtime: 9, nextOffset: null };
+        },
+      },
+    });
+
+    await expect(createReaderSource(fake.client).read("a.md")).resolves.toEqual({
+      path: "a.md",
+      text: "new text",
+      size: 8,
+      mtime: 9,
+    });
+    expect(reads).toBe(4);
+  });
+
+  it("passes on a read's Package error", async () => {
+    const fake = createFakePackageClient({
+      contract: uiContract,
+      requests: {
+        "markdown-artifacts.document.read": () => {
+          throw createPackageRequestError({ packageError: { code: "markdown-artifacts.not_text", retryable: false } });
+        },
+      },
+    });
+
+    await expect(createReaderSource(fake.client).read("a.md")).rejects.toMatchObject({
+      packageError: { code: "markdown-artifacts.not_text" },
+    });
+  });
 });
 
 describe("FolderMapping.choose", () => {

@@ -41,8 +41,8 @@ export const PACKAGE_STYLES = `
   .tree-document-row[data-document-kind="image"] .tree-name { color: var(--cloudless-color-text-muted); }
   .tree-empty { margin: 0; }
   .reader { padding: 1rem; }
-  .reader h1, .reader p { margin: 0; }
-  .reader button { align-self: flex-start; }
+  .reader > h1, .reader > p { margin: 0; }
+  .reader > button { align-self: flex-start; }
   .document-path, .mapped-path { font-family: var(--cloudless-font-mono); overflow-wrap: anywhere; }
   .folder-form > button { align-self: flex-start; }
   .folder-form label { display: flex; flex-direction: column; gap: .25rem; flex: 1 1 20rem; }

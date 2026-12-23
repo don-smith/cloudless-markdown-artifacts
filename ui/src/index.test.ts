@@ -14,6 +14,7 @@ import { mount } from "./index";
 const ROOT_GET = "markdown-artifacts.root.get";
 const ROOT_SET = "markdown-artifacts.root.set";
 const SNAPSHOT = "markdown-artifacts.tree.snapshot";
+const DOCUMENT_READ = "markdown-artifacts.document.read";
 const UI_STATE_GET = "markdown-artifacts.ui_state.get";
 const UI_STATE_PUT = "markdown-artifacts.ui_state.put";
 const ROOT = { rootId: "0123456789abcdef0123456789abcdef", path: "/home/someone/notes" };
@@ -23,6 +24,11 @@ const ENTRIES = [
   { depth: 1, name: "a10.md", kind: "markdown" },
   { depth: 0, name: "README.md", kind: "markdown" },
 ];
+const FILES: Record<string, string> = {
+  "guides/a2.md": "# Two\n\nSee [ten](a10.md#usage).\n\n## Notes\n\nNoted.\n",
+  "guides/a10.md": "# Ten\n\n## Usage\n\nUse it.\n",
+  "README.md": "# Readme\n",
+};
 
 type Requests = PackageContract["requests"];
 type RootGetHandler = (payload: PackageValue, signal?: AbortSignal) =>
@@ -43,6 +49,10 @@ function fakeClient(overrides: {
       }),
       [SNAPSHOT]: overrides.snapshot
         ?? (() => ({ revision: 1, entries: ENTRIES, nextCursor: null, truncated: false, diagnostics: [] })),
+      [DOCUMENT_READ]: (payload: PackageValue) => {
+        const text = FILES[(payload as { path: string }).path] ?? "";
+        return { text, size: new TextEncoder().encode(text).length, mtime: 1, nextOffset: null };
+      },
       [UI_STATE_GET]: () => ({ state: overrides.remembered ?? null }),
       [UI_STATE_PUT]: (payload: PackageValue) => {
         overrides.saved?.push((payload as Requests[typeof UI_STATE_PUT]["request"]).state);
@@ -135,6 +145,9 @@ describe("main view", () => {
     expect(main().querySelector("h1")?.textContent).toBe("a10.md");
     expect(main().querySelector(".document-path")?.textContent).toBe("guides/a10.md");
     expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
+    await settle();
+    expect(client.calls.find(({ operation }) => operation === DOCUMENT_READ)?.payload).toEqual({ path: "guides/a10.md", offset: 0 });
+    expect(main().querySelector("article h1")?.textContent).toBe("Ten");
 
     expect(action("Collapse all").disabled).toBe(false);
     action("Collapse all").click();
@@ -144,6 +157,64 @@ describe("main view", () => {
     expect(row("a10.md")).toBeDefined();
 
     await unmount();
+  });
+
+  it("follows a relative link to another file, selecting it in the tree", async () => {
+    const client = fakeClient({ rootGet: () => ({ root: ROOT, pickerAvailable: false }) });
+    const { root, unmount, main, row } = setup(client);
+    document.body.append(root.host);
+    await settle();
+    row("a2.md")!.click();
+    await settle();
+
+    const link = [...main().querySelectorAll("a")].find((anchor) => anchor.textContent === "ten")!;
+    expect(link.dataset.path).toBe("guides/a10.md");
+    link.click();
+    await settle();
+
+    expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
+    expect(main().querySelector("article h1")?.textContent).toBe("Ten");
+    expect(root.activeElement?.id).toBe("usage");
+    await unmount();
+    root.host.remove();
+  });
+
+  it("remembers collapsed headings and open front matter across a remount, through ui_state", async () => {
+    let stored: UiState | null = null;
+    const statefulClient = () => {
+      const client = fakeClient({ rootGet: () => ({ root: ROOT, pickerAvailable: false }) });
+      return createFakePackageClient({
+        contract: uiContract,
+        requests: {
+          ...Object.fromEntries([ROOT_GET, SNAPSHOT, DOCUMENT_READ].map((operation) => [
+            operation,
+            (payload: PackageValue, signal?: AbortSignal) => client.client.request(operation, payload, signal ? { signal } : undefined),
+          ])),
+          [UI_STATE_GET]: () => ({ state: stored }),
+          [UI_STATE_PUT]: (payload: PackageValue) => {
+            stored = (payload as Requests[typeof UI_STATE_PUT]["request"]).state;
+            return {};
+          },
+        },
+      });
+    };
+
+    const first = setup(statefulClient());
+    await settle();
+    first.row("a2.md")!.click();
+    await settle();
+    first.main().querySelector<HTMLElement>("#notes")!.click();
+    expect(first.main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("true");
+    await first.unmount();
+    expect(stored).toEqual({ collapsedHeadings: { "guides/a2.md": ["notes"] } });
+
+    const second = setup(statefulClient());
+    await settle();
+    second.row("a2.md")!.click();
+    await settle();
+    expect(second.main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("true");
+    expect(second.main().querySelector("#two")!.parentElement!.dataset.collapsed).toBe("false");
+    await second.unmount();
   });
 
   it("shows listing diagnostics and an empty folder", async () => {
