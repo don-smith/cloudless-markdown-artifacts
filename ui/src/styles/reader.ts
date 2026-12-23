@@ -24,9 +24,8 @@ export const READER_STYLES = `
   .reader-view .reader-title { margin: 0; font-size: 1.05rem; font-weight: 600; overflow-wrap: anywhere; }
   .reader-view .reader-titles p { margin: 0; }
   .reader-status:empty { display: none; }
-  .reader-actions { display: flex; gap: .4rem; }
+  .reader-actions { display: flex; gap: .2rem; }
   .reader-actions[hidden] { display: none; }
-  .reader-action { padding: .15rem .45rem; font-size: .8rem; }
   .reader-scroll {
     flex: 1 1 auto;
     min-height: 0;
@@ -173,12 +172,14 @@ export const READER_STYLES = `
     transform: rotate(90deg);
     transition: transform .15s ease;
   }
-  section[data-collapsed="true"] > [data-section-toggle]::before { transform: rotate(0deg); }
+  section[data-section][data-collapsed="true"] > [data-section-toggle]::before { transform: rotate(0deg); }
   .reader-content .cloudless-inline-copy-link {
     margin-inline-start: .4em;
     font-size: 1rem;
   }
-  section[data-collapsed="true"] > :not([data-section-toggle]) { display: none; }
+  /* Scoped to reader sections: the SDK's side panel is also a section with data-collapsed, and its
+     collapsed strip must stay visible. */
+  section[data-section][data-collapsed="true"] > :not([data-section-toggle]) { display: none; }
   @media (prefers-reduced-motion: reduce) {
     [data-section-toggle]::before { transition: none; }
   }

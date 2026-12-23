@@ -18,7 +18,6 @@ export const PACKAGE_STYLES = `
   .files p { margin: 0; overflow-wrap: anywhere; }
   .files-status:empty { display: none; }
   .files-diagnostics { margin: 0; padding-left: 1rem; }
-  .files-action { padding: .15rem .45rem; font-size: .8rem; }
   .tree-view { display: flex; flex: 1 1 auto; flex-direction: column; gap: .5rem; min-width: 0; min-height: 0; }
   .tree-filter { width: 100%; box-sizing: border-box; }
   /* Only the rows in view are drawn (tree-view.ts), so every row has the same height. */
@@ -55,5 +54,19 @@ export const PACKAGE_STYLES = `
   .folder-form label { display: flex; flex-direction: column; gap: .25rem; flex: 1 1 20rem; }
   .folder-form .cloudless-inline { align-items: flex-end; }
   .folder-path { font-family: var(--cloudless-font-mono); }
+  /* Icon-only actions (icons.ts), the same in the Files panel and the reader toolbar. No border or
+     background on hover: the icon turns bolder and takes the accent colour. */
+  .icon-action {
+    display: inline-grid; flex: none; place-items: center; width: 1.75rem; height: 1.75rem; padding: 0;
+    border: 0; border-radius: var(--cloudless-radius-control); background: transparent;
+    color: var(--cloudless-color-text-muted); font: inherit; cursor: pointer;
+  }
+  .icon-action .icon { stroke-width: 2; }
+  .icon-action:hover:not(:disabled),
+  .icon-action:focus-visible { color: var(--cloudless-color-accent); }
+  .icon-action:hover:not(:disabled) .icon,
+  .icon-action:focus-visible .icon { stroke-width: 3; }
+  .icon-action:focus-visible { outline: 2px solid var(--cloudless-color-focus); outline-offset: -2px; }
+  .icon-action:disabled { opacity: .45; cursor: default; }
   .error { color: var(--cloudless-color-danger); font-family: var(--cloudless-font-mono); }
 `;

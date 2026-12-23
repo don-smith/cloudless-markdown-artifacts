@@ -15,6 +15,7 @@ import {
 } from "@cloudless/package-ui-sdk";
 
 import type { PackageContract, Root, UiState } from "./contract.generated";
+import { createExpandCollapseButtons } from "./icons";
 import { fromTarget, resourceLabel, toTarget } from "./links";
 import { ReaderMemory } from "./reader-memory";
 import { createReaderView } from "./reader-view";
@@ -109,17 +110,12 @@ export function mount(context: PackageMountContext): PackageUnmount {
   treeView.element.hidden = true;
   files.append(filesStatus, diagnostics, treeView.element);
 
-  const action = (label: string, run: () => void): HTMLButtonElement => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "cloudless-control cloudless-control--secondary files-action";
-    button.textContent = label;
-    button.disabled = true;
-    button.addEventListener("click", run);
-    return button;
-  };
-  const expandAll = action("Expand all", () => treeView.expandAll());
-  const collapseAll = action("Collapse all", () => treeView.collapseAll());
+  const { expandAll, collapseAll } = createExpandCollapseButtons({
+    expandAll: () => treeView.expandAll(),
+    collapseAll: () => treeView.collapseAll(),
+  });
+  expandAll.disabled = true;
+  collapseAll.disabled = true;
 
   const remembered = createRememberedState<UiState>({
     load: async () => (await client.request("markdown-artifacts.ui_state.get", {})).state,

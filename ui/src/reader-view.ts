@@ -30,6 +30,7 @@ import {
 
 import { diagramRenderer } from "./diagrams";
 import { highlight as highlightCode } from "./highlight";
+import { createExpandCollapseButtons } from "./icons";
 import type { ReaderMemory } from "./reader-memory";
 import { MarkdownRenderer, applyHeadingIds } from "./reader/renderer";
 import {
@@ -136,17 +137,11 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
   titles.append(title, pathLine, status);
   const actions = document.createElement("div");
   actions.className = "reader-actions";
-  const button = (label: string, run: () => void): HTMLButtonElement => {
-    const control = document.createElement("button");
-    control.type = "button";
-    control.className = "cloudless-control cloudless-control--secondary reader-action";
-    control.textContent = label;
-    control.addEventListener("click", run);
-    return control;
-  };
-  const collapseButton = button("Collapse all", () => view.collapseAll());
-  const expandButton = button("Expand all", () => view.expandAll());
-  actions.append(collapseButton, expandButton);
+  const { expandAll, collapseAll } = createExpandCollapseButtons({
+    expandAll: () => view.expandAll(),
+    collapseAll: () => view.collapseAll(),
+  });
+  actions.append(expandAll, collapseAll);
   actions.hidden = true;
   toolbar.append(titles, actions);
 

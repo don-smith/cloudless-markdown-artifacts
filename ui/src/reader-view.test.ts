@@ -67,7 +67,7 @@ function setup(files: Files, overrides: Partial<ReaderViewOptions> = {}) {
   const page = () => view.element.querySelector<HTMLElement>(".reader-scroll")!;
   const article = () => view.element.querySelector<HTMLElement>("article.reader-content")!;
   const action = (name: string) =>
-    [...view.element.querySelectorAll<HTMLButtonElement>(".reader-actions button")].find((b) => b.textContent === name)!;
+    [...view.element.querySelectorAll<HTMLButtonElement>(".reader-actions button")].find((b) => b.getAttribute("aria-label") === name)!;
   const section = (id: string) => view.element.querySelector(`#${id}`)!.parentElement!;
   return { view, memory, read, asset, highlight, diagrams, onOpenLink, onInternalLink, page, article, action, section };
 }
@@ -131,6 +131,17 @@ describe("sections", () => {
     const { view, memory, section, action } = setup(files);
     await view.open("guide.md", "markdown");
     expect(action("Collapse all").closest<HTMLElement>(".reader-actions")!.hidden).toBe(false);
+    // Icon-only controls, the same ones the Files panel uses, in the same order.
+    const actions = [...view.element.querySelectorAll<HTMLButtonElement>(".reader-actions button")];
+    expect(actions.map((button) => button.getAttribute("aria-label"))).toEqual(["Expand all", "Collapse all"]);
+    for (const button of actions) {
+      expect(button.className).toBe("icon-action");
+      expect(button.title).toBe(button.getAttribute("aria-label"));
+      expect(button.textContent).toBe("");
+      expect(button.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    }
+    expect(action("Expand all").querySelector("svg")?.dataset.icon).toBe("expand-all");
+    expect(action("Collapse all").querySelector("svg")?.dataset.icon).toBe("collapse-all");
 
     view.element.querySelector<HTMLElement>("#install")!.click();
     expect(section("install").dataset.collapsed).toBe("true");

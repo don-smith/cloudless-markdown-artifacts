@@ -107,8 +107,45 @@ function setup(
   const row = (name: string) => rows().find((candidate) => candidate.getAttribute("aria-label") === name);
   const action = (name: string) =>
     [...panel().querySelectorAll<HTMLButtonElement>(".cloudless-panel-side__actions button")]
-      .find((candidate) => candidate.textContent === name)!;
+      .find((candidate) => candidate.getAttribute("aria-label") === name)!;
   return { root, unmount, panel, main, rows, row, action, sheetsBefore };
+}
+
+/** The Files panel's collapsed strip. */
+function filesStrip(root: ShadowRoot): HTMLButtonElement {
+  return root.querySelector<HTMLButtonElement>('.cloudless-panel-side[data-panel-id="files"] .cloudless-panel-strip')!;
+}
+
+/**
+ * The adopted rules that would hide `element` or one of its ancestors: `display: none`, or no
+ * width or height. happy-dom does no layout, so this reads the selectors the mount adopted.
+ */
+function hiddenBy(root: ShadowRoot, element: Element): string[] {
+  const found: string[] = [];
+  const visit = (rules: CSSRuleList): void => {
+    for (const rule of rules) {
+      if ("cssRules" in rule && !(rule instanceof CSSStyleRule)) {
+        visit((rule as CSSGroupingRule).cssRules);
+        continue;
+      }
+      if (!(rule instanceof CSSStyleRule)) continue;
+      const style = rule.style;
+      const hides = style.getPropertyValue("display") === "none"
+        || ["width", "height", "max-width", "max-height"].some((name) => /^0(px|rem|em|%)?$/.test(style.getPropertyValue(name).trim()));
+      if (!hides) continue;
+      for (let node: Element | null = element; node !== null; node = node.parentElement) {
+        let matches = false;
+        try {
+          matches = node.matches(rule.selectorText);
+        } catch {
+          // A selector happy-dom cannot parse is not one of this Package's hiding rules.
+        }
+        if (matches) found.push(rule.selectorText);
+      }
+    }
+  };
+  for (const sheet of root.adoptedStyleSheets) visit(sheet.cssRules);
+  return found;
 }
 
 async function settle(): Promise<void> {
@@ -162,7 +199,7 @@ describe("main view", () => {
 
   it("lists the mapped folder, opens a file, and expands and collapses every folder", async () => {
     const client = fakeClient({ rootGet: () => ({ root: ROOT, pickerAvailable: true }) });
-    const { unmount, main, row, action } = setup(client);
+    const { unmount, main, panel, row, action } = setup(client);
     await settle();
 
     expect(main().querySelector("h1")?.textContent).toBe("notes");
@@ -175,6 +212,18 @@ describe("main view", () => {
     await settle();
     expect(client.calls.find(({ operation }) => operation === DOCUMENT_READ)?.payload).toEqual({ path: "guides/a10.md", offset: 0 });
     expect(main().querySelector("article h1")?.textContent).toBe("Ten");
+
+    // Icon-only controls, the same ones the reader toolbar uses, in the same order.
+    const actions = [...panel().querySelectorAll<HTMLButtonElement>(".cloudless-panel-side__actions button")];
+    expect(actions.map((button) => button.getAttribute("aria-label"))).toEqual(["Expand all", "Collapse all"]);
+    for (const button of actions) {
+      expect(button.className).toBe("icon-action");
+      expect(button.title).toBe(button.getAttribute("aria-label"));
+      expect(button.textContent).toBe("");
+      expect(button.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    }
+    expect(action("Expand all").querySelector("svg")?.dataset.icon).toBe("expand-all");
+    expect(action("Collapse all").querySelector("svg")?.dataset.icon).toBe("collapse-all");
 
     expect(action("Collapse all").disabled).toBe(false);
     action("Collapse all").click();
@@ -321,6 +370,44 @@ describe("main view", () => {
 
     expect(panel().dataset.collapsed).toBe("true");
     expect(panel().style.getPropertyValue("--cloudless-panel-width")).toBe("300px");
+
+    await unmount();
+  });
+
+  it("collapses the Files panel to a strip named Files that expands it again", async () => {
+    const client = fakeClient({ rootGet: () => ({ root: ROOT, pickerAvailable: false }) });
+    const { root, unmount, panel, row } = setup(client);
+    await settle();
+
+    panel().querySelector<HTMLButtonElement>(".cloudless-panel-chevron")!.click();
+    expect(panel().dataset.collapsed).toBe("true");
+    const strip = filesStrip(root);
+    expect(strip.hidden).toBe(false);
+    expect(strip.getAttribute("aria-label")).toBe("Expand Files");
+    expect(strip.textContent).toBe("Files");
+    expect(hiddenBy(root, strip)).toEqual([]);
+
+    strip.click();
+    expect(panel().dataset.collapsed).toBe("false");
+    expect(strip.hidden).toBe(true);
+    expect(panel().querySelector<HTMLElement>(".cloudless-panel-side__body")!.hidden).toBe(false);
+    expect(panel().querySelector<HTMLElement>(".tree-view")!.hidden).toBe(false);
+    expect(row("README.md")).toBeDefined();
+
+    await unmount();
+  });
+
+  it("shows the Files strip after a remount with a remembered collapsed layout", async () => {
+    const client = fakeClient({ remembered: { layout: { files: { width: 300, collapsed: true } } } });
+    const { root, unmount, panel } = setup(client);
+    await settle();
+
+    expect(panel().dataset.collapsed).toBe("true");
+    const strip = filesStrip(root);
+    expect(strip.hidden).toBe(false);
+    expect(hiddenBy(root, strip)).toEqual([]);
+    strip.click();
+    expect(panel().dataset.collapsed).toBe("false");
 
     await unmount();
   });
