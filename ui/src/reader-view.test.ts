@@ -420,6 +420,22 @@ describe("images, code and diagrams", () => {
     expect(diagrams.render).toHaveBeenCalledWith(page().querySelector("article"));
     expect(page().querySelector('pre[data-diagram="mermaid"]')!.textContent).toBe("flowchart LR\n  A --> B");
   });
+
+  it("loads a listed image whose name has a space or a non-ASCII character by its real path", async () => {
+    const { view, page, asset } = setup({
+      "docs/guide.md": { kind: "markdown", text: "![shot](<Screen Shot 1.png>) ![map](图/地图.png)" },
+      "docs/Screen Shot 1.png": { kind: "image", dataUrl: PNG },
+      "docs/图/地图.png": { kind: "image", dataUrl: PNG },
+    });
+    await view.open("docs/guide.md", "markdown");
+    await view.settled();
+
+    expect(asset).toHaveBeenCalledWith("docs/Screen Shot 1.png", expect.any(AbortSignal));
+    expect(asset).toHaveBeenCalledWith("docs/图/地图.png", expect.any(AbortSignal));
+    expect(page().querySelector('img[alt="shot"]')!.getAttribute("src")).toBe(PNG);
+    expect(page().querySelector('img[alt="map"]')!.getAttribute("src")).toBe(PNG);
+    expect(page().querySelector('[data-image-unavailable="true"]')).toBeNull();
+  });
 });
 
 describe("failures and ordering", () => {

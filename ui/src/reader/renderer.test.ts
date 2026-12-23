@@ -36,6 +36,15 @@ describe('MarkdownRenderer', () => {
     expect(rendered.html.match(/data-image-unavailable="true"/g)).toHaveLength(2);
   });
 
+  it('gives an image with a space or a non-ASCII name its real, decoded path', () => {
+    const renderer = MarkdownRenderer.create();
+    const rendered = renderer.render('![a](<my pic.png>) ![b](图/a.png) ![c](my%20pic.png)', 'docs/guide.md');
+
+    expect(rendered.html.match(/data-asset-path="docs\/my pic.png"/g)).toHaveLength(2);
+    expect(rendered.html).toContain('data-asset-path="docs/图/a.png"');
+    expect(rendered.html).not.toContain('%');
+  });
+
   it('rewrites local links without making the frame navigate', () => {
     const renderer = MarkdownRenderer.create();
     const rendered = renderer.render('[next](next.md#Part) [here](#Intro) [notes](../notes.txt)', 'docs/guide.md');
