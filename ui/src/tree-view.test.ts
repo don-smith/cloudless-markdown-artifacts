@@ -192,6 +192,111 @@ describe("tree view", () => {
     expect(await csp.stop()).toEqual([]);
   });
 
+  it("gives each row its position among its siblings", () => {
+    setup();
+
+    expect(row("Guides").getAttribute("aria-posinset")).toBe("1");
+    expect(row("Guides").getAttribute("aria-setsize")).toBe("3");
+    expect(row("notes.txt").getAttribute("aria-posinset")).toBe("3");
+    expect(row("Advanced").getAttribute("aria-setsize")).toBe("2");
+    expect(row("Welcome.md").getAttribute("aria-posinset")).toBe("2");
+    expect(row("API.md").getAttribute("aria-setsize")).toBe("1");
+  });
+
+  describe("a large tree", () => {
+    /** 50 folders of 100 files: 5,050 rows when expanded. */
+    const large = buildTree(
+      Array.from({ length: 50 }, (_, folder) => [
+        { depth: 0, name: `folder ${folder + 1}`, kind: "folder" as const },
+        ...Array.from({ length: 100 }, (_, file) => ({
+          depth: 1,
+          name: `f${folder + 1}-${file + 1}.md`,
+          kind: "markdown" as const,
+        })),
+      ]).flat(),
+    );
+    const ROWS = 5050;
+    const treeElement = () => document.querySelector<HTMLElement>('[role="tree"]')!;
+    const spacers = () =>
+      [...treeElement().querySelectorAll<HTMLElement>(".tree-spacer")].map((spacer) =>
+        spacer.style.getPropertyValue("height"));
+
+    function setupLarge(viewport?: number) {
+      view = createTreeView({ onSelect: vi.fn() });
+      document.body.append(view.element);
+      if (viewport !== undefined) {
+        Object.defineProperty(treeElement(), "clientHeight", { configurable: true, value: viewport });
+      }
+      view.setTree(large);
+      return view;
+    }
+
+    const scrollTo = (top: number) => {
+      treeElement().scrollTop = top;
+      treeElement().dispatchEvent(new Event("scroll"));
+    };
+
+    it("draws only a window of rows, with spacers for the rest", () => {
+      setupLarge();
+
+      expect(rows().length).toBeGreaterThan(0);
+      expect(rows().length).toBeLessThan(400);
+      expect(labels()[0]).toBe("folder 1");
+      expect(row("f1-1.md").getAttribute("aria-posinset")).toBe("1");
+      expect(row("f1-1.md").getAttribute("aria-setsize")).toBe("100");
+      // Spacers are not tree items, and together with the rows they cover every row.
+      expect(treeElement().querySelectorAll(".tree-spacer[aria-hidden='true']")).toHaveLength(2);
+      const [top, bottom] = spacers().map((height) => Number.parseFloat(height));
+      expect(top).toBe(0);
+      expect(bottom! / 28).toBe(ROWS - rows().length);
+    });
+
+    it("draws the rows scrolled into view", () => {
+      setupLarge(280);
+      expect(rows().length).toBeLessThan(100);
+
+      scrollTo(28 * 3000);
+      expect(labels()).toContain("f30-71.md");
+      expect(labels()).not.toContain("folder 1");
+      const [top, bottom] = spacers().map((height) => Number.parseFloat(height));
+      expect(top! / 28 + rows().length + bottom! / 28).toBe(ROWS);
+      // The tab stop stays on a drawn row while the cursor is out of view.
+      expect(rows().filter((candidate) => candidate.tabIndex === 0)).toHaveLength(1);
+    });
+
+    it("moves the cursor to the last and first rows, drawing and focusing them", () => {
+      setupLarge(280);
+      key(row("folder 1"), "End");
+      expect(document.activeElement).toBe(row("f50-100.md"));
+      expect(labels()).not.toContain("folder 1");
+
+      key(row("f50-100.md"), "Home");
+      expect(document.activeElement).toBe(row("folder 1"));
+      expect(labels()).not.toContain("f50-100.md");
+    });
+
+    it("collapses and expands every folder, drawing only a window", () => {
+      setupLarge(280);
+      view!.collapseAll();
+      expect(labels().every((label) => label!.startsWith("folder "))).toBe(true);
+      expect(rows().length + Number.parseFloat(spacers()[1]!) / 28).toBe(50);
+      view!.expandAll();
+      expect(rows().length).toBeLessThan(100);
+      expect(labels()[0]).toBe("folder 1");
+    });
+
+    it("keeps the cursor when a drawn row takes focus", () => {
+      setupLarge(280);
+      scrollTo(28 * 1000);
+      const target = row("f10-91.md");
+      target.focus();
+      expect(target.tabIndex).toBe(0);
+      expect(rows().filter((candidate) => candidate.tabIndex === 0)).toEqual([target]);
+      key(target, "ArrowDown");
+      expect(document.activeElement).toBe(row("f10-92.md"));
+    });
+  });
+
   it("removes itself and its listeners on dispose, idempotently", () => {
     const { onSelect } = setup();
     const element = view!.element;

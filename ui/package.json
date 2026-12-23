@@ -6,8 +6,8 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "typecheck": "cloudless-contract-types --contract ../ui-contract.json --out src/contract.generated.ts --type-name PackageContract --check && tsc --noEmit && tsc --noEmit -p csp-harness",
-    "lint": "eslint src vite.config.ts csp-harness playwright.config.ts",
+    "typecheck": "cloudless-contract-types --contract ../ui-contract.json --out src/contract.generated.ts --type-name PackageContract --check && tsc --noEmit && tsc --noEmit -p csp-harness && tsc --noEmit -p measure",
+    "lint": "eslint src vite.config.ts csp-harness playwright.config.ts measure vitest.measure.config.ts",
     "test": "vitest run",
     "contract-types": "cloudless-contract-types --contract ../ui-contract.json --out src/contract.generated.ts --type-name PackageContract",
     "test:csp": "playwright test --config playwright.config.ts"

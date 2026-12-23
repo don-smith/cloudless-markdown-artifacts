@@ -13,17 +13,24 @@ export const PACKAGE_STYLES = `
     position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
     clip: rect(0 0 0 0); white-space: nowrap; border: 0;
   }
-  .files { padding: .5rem; gap: .5rem; }
+  /* The Files panel fills its body, so the tree below is the part that scrolls. */
+  .files { padding: .5rem; gap: .5rem; height: 100%; min-height: 0; box-sizing: border-box; }
   .files p { margin: 0; overflow-wrap: anywhere; }
   .files-status:empty { display: none; }
   .files-diagnostics { margin: 0; padding-left: 1rem; }
   .files-action { padding: .15rem .45rem; font-size: .8rem; }
-  .tree-view { display: flex; flex-direction: column; gap: .5rem; min-width: 0; }
+  .tree-view { display: flex; flex: 1 1 auto; flex-direction: column; gap: .5rem; min-width: 0; min-height: 0; }
   .tree-filter { width: 100%; box-sizing: border-box; }
-  .tree { display: flex; flex-direction: column; min-width: 0; }
+  /* Only the rows in view are drawn (tree-view.ts), so every row has the same height. */
+  .tree {
+    --tree-row-height: 1.75rem;
+    display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 10rem; overflow-y: auto;
+  }
+  .tree > * { flex: none; }
   .tree-row {
     --tree-level: 0;
-    display: flex; align-items: baseline; gap: .3rem; width: 100%; min-width: 0;
+    display: flex; align-items: center; gap: .3rem; width: 100%; min-width: 0;
+    height: var(--tree-row-height); box-sizing: border-box;
     padding: .2rem .45rem .2rem calc(.45rem + var(--tree-level) * 1.15rem);
     border: 0; border-radius: var(--cloudless-radius-control); background: transparent;
     color: var(--cloudless-color-text); font: inherit; text-align: left; cursor: pointer;

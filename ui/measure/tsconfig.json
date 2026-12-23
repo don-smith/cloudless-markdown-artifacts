@@ -1,0 +1,7 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "vite/client"]
+  },
+  "include": [".", "../vitest.measure.config.ts", "../src/markdown-it-task-lists.d.ts"]
+}

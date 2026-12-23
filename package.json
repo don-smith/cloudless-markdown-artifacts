@@ -12,6 +12,7 @@
     "validate": "cargo run --quiet --locked -p cloudless-package-contract --bin cloudless-package-validate -- source .",
     "validate:dist": "node scripts/validate-dist.mjs",
     "check:vendor": "node scripts/verify-vendor.mjs",
+    "measure:root": "node scripts/measure-root.mjs",
     "test": "npm run validate && npm run check:vendor && cargo test --workspace --locked && npm --workspace generated-package-ui test && node --test scripts/targets.test.mjs scripts/assemble-package.test.mjs scripts/build-package.test.mjs"
   },
   "overrides": {

@@ -54,7 +54,7 @@ The contract declares the reader's operations: `root.get`, `root.set`, `root.cle
 | `ui/src/index.ts` | Mounts the Package UI, with its SDK panel layout, and communicates through the supplied `PackageClient`. |
 | `ui/src/source.ts` | `ReaderSource`, the only data seam for rendering, and `FolderMapping`, both over the `PackageClient`. |
 | `ui/src/settings.ts` | The settings view and the folder form it shares with the first-run prompt. |
-| `ui/src/tree-view.ts` | The Files tree: ARIA tree keys, filter, Expand all and Collapse all. |
+| `ui/src/tree-view.ts` | The Files tree: ARIA tree keys, filter, Expand all and Collapse all, drawing only the rows in view. |
 | `ui/src/reader-view.ts` | The reader: rendered Markdown with sections and front matter, plain text, images, and read failures. |
 | `ui/src/story-view.ts` | The story frame over a content view, and the checks on each message from it. |
 | `ui/src/links.ts` | File and heading addresses, `files/<path>#<heading-id>`, and their validation. |
@@ -70,6 +70,7 @@ The contract declares the reader's operations: `root.get`, `root.set`, `root.cle
 | `scripts/assemble-package.mjs` | Assembles the native Backend, UI, contract, and manifest bytes into `dist/`. |
 | `scripts/validate-dist.mjs` | Applies Package Admission's rules to `dist/` and smoke-launches the Backend. |
 | `scripts/verify-vendor.mjs` | Fails when a vendored SDK file no longer matches recorded provenance. |
+| `scripts/measure-root.mjs` | `npm run measure:root`: times a real folder (default `~/.myflow`) through the ignored `backend/tests/measure_root.rs` and `ui/measure/root.measure.ts`, on demand and never in `npm test`. |
 | `vendor/cloudless/` | Contains the generated copies of the Package Process Protocol and SDK source used by this project. |
 | `cloudless-authoring.json` | Records template, protocol, UI host, SDK provenance, and request namespace information. |
 | `Cargo.lock` and `package-lock.json` | Lock this project's Rust and JavaScript dependency graphs. Commit both. |

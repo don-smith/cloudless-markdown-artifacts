@@ -13,6 +13,12 @@ import type { TreeNode } from "./source";
  * Folders start expanded; collapsed folders are remembered for the mount. While a filter is
  * active every matching folder is shown expanded, and toggles apply to the filtered view only, so
  * clearing the filter brings back the earlier expansion and cursor.
+ *
+ * Only the rows scrolled into view, and a margin around them, are drawn: a mapped folder can list
+ * tens of thousands of entries. Two spacers stand in for the rows above and below, each row says
+ * where it sits among its siblings (`aria-posinset`, `aria-setsize`), and moving the cursor
+ * scrolls its row into view. While the cursor's row is out of view, the first drawn row is the
+ * tab stop, and focusing any row moves the cursor there.
  */
 export type TreeView = Readonly<{
   /** The filter field and the tree. */
@@ -33,6 +39,13 @@ export type TreeViewOptions = Readonly<{
 }>;
 
 let sequence = 0;
+
+/** The row height before one has been measured, in CSS pixels. */
+const FALLBACK_ROW_HEIGHT = 28;
+/** Rows drawn above and below the viewport. */
+const OVERSCAN = 20;
+/** The viewport assumed, in rows, while the tree has no height (hidden, or no layout). */
+const UNMEASURED_ROWS = 200;
 
 export function createTreeView(options: TreeViewOptions): TreeView {
   sequence += 1;
@@ -73,8 +86,17 @@ export function createTreeView(options: TreeViewOptions): TreeView {
   let unfilteredCursorPath: string | undefined;
   let selectedPath: string | undefined;
   let items: VisibleTreeItem[] = [];
+  /** Each visible item's index, by path. */
+  let indexes = new Map<string, number>();
+  /** Each visible item's 1-based place among its siblings, and how many siblings it has. */
+  let positions = new Map<string, readonly [number, number]>();
+  let expanded: ReadonlySet<string> = new Set();
   let shown: TreeNode[] = [];
   let disposed = false;
+  let rowHeight = FALLBACK_ROW_HEIGHT;
+  let rowHeightMeasured = false;
+  /** The drawn range, `[first, last)`, or null before anything is drawn. */
+  let drawn: readonly [number, number] | null = null;
 
   const filtering = (): boolean => query.trim() !== "";
   const collapsedNow = (): Set<string> => (filtering() ? filterCollapsed : collapsed);
@@ -82,7 +104,8 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     const hidden = collapsedNow();
     return new Set([...initialExpandedPaths(shown)].filter((path) => !hidden.has(path)));
   };
-  const find = (path: string | undefined) => items.find((item) => item.node.path === path);
+  const indexOf = (path: string | undefined): number => (path === undefined ? -1 : (indexes.get(path) ?? -1));
+  const find = (path: string | undefined): VisibleTreeItem | undefined => items[indexOf(path)];
 
   /** Keeps the cursor on a visible row: the nearest visible ancestor, or the first row. */
   const settleCursor = (): void => {
@@ -98,19 +121,104 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     cursorPath = items[0]?.node.path;
   };
 
+  const viewport = (): number => (tree.clientHeight > 0 ? tree.clientHeight : UNMEASURED_ROWS * rowHeight);
+
+  /** The range of rows to draw for the current scroll position. */
+  const windowRange = (): readonly [number, number] => {
+    const top = Math.max(0, tree.scrollTop);
+    const first = Math.min(items.length, Math.max(0, Math.floor(top / rowHeight) - OVERSCAN));
+    const last = Math.min(items.length, Math.ceil((top + viewport()) / rowHeight) + OVERSCAN);
+    return [first, Math.max(first, last)];
+  };
+
+  const spacer = (rows: number): HTMLElement => {
+    const element = document.createElement("div");
+    element.className = "tree-spacer";
+    element.setAttribute("role", "none");
+    element.setAttribute("aria-hidden", "true");
+    element.style.setProperty("height", `${rows * rowHeight}px`);
+    return element;
+  };
+
+  /** Draws the rows in view, replacing what was drawn. */
+  const draw = (): void => {
+    const range = windowRange();
+    drawn = range;
+    const [first, last] = range;
+    const cursorIndex = indexOf(cursorPath);
+    const cursorDrawn = cursorIndex >= first && cursorIndex < last;
+    const hadFocus = tree.contains(activeElement());
+    const rows = document.createDocumentFragment();
+    rows.append(spacer(first));
+    for (let index = first; index < last; index += 1) {
+      const element = row(items[index]!);
+      if (!cursorDrawn && index === first) element.tabIndex = 0;
+      rows.append(element);
+    }
+    rows.append(spacer(items.length - last));
+    tree.replaceChildren(rows);
+    if (!rowHeightMeasured) measureRowHeight();
+    // The focused row was drawn again: keep focus on its replacement.
+    if (hadFocus) {
+      const replacement = rowElement(cursorPath);
+      if (replacement !== undefined) replacement.focus({ preventScroll: true });
+    }
+  };
+
+  /** Learns the drawn row height once the tree has layout, and redraws if it differs. */
+  const measureRowHeight = (): void => {
+    const height = tree.querySelector<HTMLElement>(".tree-row")?.getBoundingClientRect().height ?? 0;
+    if (height <= 0) return;
+    rowHeightMeasured = true;
+    if (Math.abs(height - rowHeight) < 0.5) return;
+    rowHeight = height;
+    draw();
+  };
+
+  const activeElement = (): Element | null => {
+    const root = tree.getRootNode() as Document | ShadowRoot;
+    return root.activeElement ?? null;
+  };
+
+  const rowElement = (path: string | undefined): HTMLElement | undefined => {
+    if (path === undefined) return undefined;
+    for (const candidate of tree.querySelectorAll<HTMLElement>("[data-tree-path]")) {
+      if (candidate.dataset.treePath === path) return candidate;
+    }
+    return undefined;
+  };
+
+  /** Each visible item's place among its siblings. */
+  const placeAll = (nodes: readonly TreeNode[], into: Map<string, readonly [number, number]>): void => {
+    nodes.forEach((node, index) => {
+      into.set(node.path, [index + 1, nodes.length]);
+      if (node.kind === "folder" && expanded.has(node.path)) placeAll(node.children, into);
+    });
+  };
+
   const render = (): void => {
     shown = filterTree(source, query);
-    const expanded = expandedNow();
+    expanded = expandedNow();
     items = visibleItems(shown, expanded);
+    indexes = new Map(items.map((item, index) => [item.node.path, index]));
+    positions = new Map();
+    placeAll(shown, positions);
     settleCursor();
-    const rows = document.createDocumentFragment();
-    for (const item of items) rows.append(row(item, expanded));
-    tree.replaceChildren(rows);
+    draw();
     empty.hidden = items.length > 0;
     empty.textContent = source.length === 0 ? "No files to show." : "No files match the filter.";
   };
 
-  const row = (item: VisibleTreeItem, expanded: ReadonlySet<string>): HTMLButtonElement => {
+  /** Scrolls the tree so the row at `index` is in view. */
+  const scrollToIndex = (index: number): void => {
+    if (index < 0) return;
+    const top = index * rowHeight;
+    const height = viewport();
+    if (top < tree.scrollTop) tree.scrollTop = top;
+    else if (top + rowHeight > tree.scrollTop + height) tree.scrollTop = top + rowHeight - height;
+  };
+
+  const row = (item: VisibleTreeItem): HTMLButtonElement => {
     const { node, level } = item;
     const button = document.createElement("button");
     button.type = "button";
@@ -118,6 +226,9 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     button.className = node.kind === "folder" ? "tree-row tree-folder-row" : "tree-row tree-document-row";
     button.setAttribute("aria-label", node.name);
     button.setAttribute("aria-level", String(level));
+    const [position, size] = positions.get(node.path) ?? [1, 1];
+    button.setAttribute("aria-posinset", String(position));
+    button.setAttribute("aria-setsize", String(size));
     button.setAttribute("aria-selected", String(selectedPath === node.path));
     button.tabIndex = cursorPath === node.path ? 0 : -1;
     button.dataset.treePath = node.path;
@@ -146,12 +257,11 @@ export function createTreeView(options: TreeViewOptions): TreeView {
 
   const focusCursor = (): void => {
     if (cursorPath === undefined) return;
-    for (const candidate of tree.querySelectorAll<HTMLElement>("[data-tree-path]")) {
-      if (candidate.dataset.treePath === cursorPath) {
-        candidate.focus();
-        return;
-      }
-    }
+    const index = indexOf(cursorPath);
+    scrollToIndex(index);
+    const [first, last] = windowRange();
+    if (drawn === null || first !== drawn[0] || last !== drawn[1]) draw();
+    rowElement(cursorPath)?.focus({ preventScroll: true });
   };
 
   const toggle = (path: string): void => {
@@ -169,7 +279,7 @@ export function createTreeView(options: TreeViewOptions): TreeView {
 
   const move = (delta: number): void => {
     if (items.length === 0) return;
-    const current = Math.max(0, items.findIndex((item) => item.node.path === cursorPath));
+    const current = Math.max(0, indexOf(cursorPath));
     moveTo(items[Math.min(items.length - 1, Math.max(0, current + delta))]?.node.path);
   };
 
@@ -229,6 +339,23 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     if (item.node.kind !== "folder") render();
   };
 
+  /** A drawn row took focus: the cursor follows it, and it becomes the tab stop. */
+  const onFocusin = (event: FocusEvent): void => {
+    const target = (event.target as Element | null)?.closest<HTMLElement>("[data-tree-path]");
+    const path = target?.dataset.treePath;
+    if (target == null || path === undefined || path === cursorPath) return;
+    cursorPath = path;
+    for (const candidate of tree.querySelectorAll<HTMLElement>("[data-tree-path]")) {
+      candidate.tabIndex = candidate === target ? 0 : -1;
+    }
+  };
+
+  const onScroll = (): void => {
+    const [first, last] = windowRange();
+    if (drawn !== null && first === drawn[0] && last === drawn[1]) return;
+    draw();
+  };
+
   const onInput = (): void => {
     const wasFiltering = filtering();
     query = filter.value;
@@ -240,7 +367,15 @@ export function createTreeView(options: TreeViewOptions): TreeView {
 
   tree.addEventListener("keydown", onKeydown);
   tree.addEventListener("click", onClick);
+  tree.addEventListener("focusin", onFocusin);
+  tree.addEventListener("scroll", onScroll, { passive: true });
   filter.addEventListener("input", onInput);
+  // The viewport grows when the panel is resized or the tree is first shown.
+  const resizes = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => {
+    if (!rowHeightMeasured) measureRowHeight();
+    onScroll();
+  });
+  resizes?.observe(tree);
   render();
 
   return {
@@ -275,6 +410,9 @@ export function createTreeView(options: TreeViewOptions): TreeView {
       disposed = true;
       tree.removeEventListener("keydown", onKeydown);
       tree.removeEventListener("click", onClick);
+      tree.removeEventListener("focusin", onFocusin);
+      tree.removeEventListener("scroll", onScroll);
+      resizes?.disconnect();
       filter.removeEventListener("input", onInput);
       element.remove();
     },
