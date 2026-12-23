@@ -149,6 +149,10 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 256
+    },
+    "storyView": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
     }
   },
   "requests": {
@@ -371,6 +375,57 @@
             "maximum": 184320
           }
         }
+      }
+    },
+    "markdown-artifacts.story.open": {
+      "request": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/relativePath"
+          }
+        }
+      },
+      "response": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "view",
+          "url"
+        ],
+        "properties": {
+          "view": {
+            "$ref": "#/$defs/storyView"
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 1024,
+            "pattern": "^cloudless-content://localhost/[0-9a-f]{32}/[^/]"
+          }
+        }
+      }
+    },
+    "markdown-artifacts.story.close": {
+      "request": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "view"
+        ],
+        "properties": {
+          "view": {
+            "$ref": "#/$defs/storyView"
+          }
+        }
+      },
+      "response": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
       }
     },
     "markdown-artifacts.ui_state.get": {

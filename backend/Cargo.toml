@@ -12,6 +12,8 @@ ignore.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+cloudless-package-contract = { path = "../vendor/cloudless/package-contract" }
 cloudless-package-sdk = { path = "../vendor/cloudless/package-sdk" }
 tokio.workspace = true
 

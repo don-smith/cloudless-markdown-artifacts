@@ -27,5 +27,7 @@
     "views": ["settings"],
     "contract": { "path": "ui/contract.json", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
   },
-  "capabilities": []
+  "capabilities": [
+    { "identity": "cloudless.content-views", "major": 1, "minMinor": 0, "maxMinor": 0 }
+  ]
 }

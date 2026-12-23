@@ -11,10 +11,11 @@ use cloudless_generated_package_backend::paths::{
 };
 use cloudless_generated_package_backend::{
     ASSET_READ, CHANGED, DOCUMENT_READ, NOT_FOUND, OUTSIDE_ROOT, ROOT_CLEAR, ROOT_GET,
-    ROOT_INVALID, ROOT_NOT_SET, ROOT_SET, TREE_SNAPSHOT, UI_STATE_GET, UI_STATE_PUT,
+    ROOT_INVALID, ROOT_NOT_SET, ROOT_SET, STORY_CLOSE, STORY_OPEN, TREE_SNAPSHOT, UI_STATE_GET,
+    UI_STATE_PUT,
 };
 use serde_json::{Value, json};
-use support::{active, empty, library, map, snapshot_of, start};
+use support::{active, active_with_stories, empty, library, map, snapshot_of, start};
 
 fn refusal_reason(error: &cloudless_package_sdk::BackendError) -> String {
     error.details()["reason"]
@@ -292,7 +293,7 @@ async fn session_never_writes() {
     let before = snapshot_of(root.path());
     let outside_before = snapshot_of(outside.path());
 
-    let mut harness = active(data.path()).await;
+    let mut harness = active_with_stories(data.path()).await;
     harness.request(ROOT_GET, empty()).await.unwrap();
     map(&mut harness, root.path()).await;
     let page = harness.request(TREE_SNAPSHOT, empty()).await.unwrap();
@@ -311,6 +312,17 @@ async fn session_never_writes() {
             .request(DOCUMENT_READ, json!({ "path": path, "offset": 0 }))
             .await;
         let _ = harness.request(ASSET_READ, json!({ "path": path })).await;
+    }
+    let opened = harness
+        .request(STORY_OPEN, json!({ "path": "story.html" }))
+        .await
+        .unwrap();
+    harness
+        .request(STORY_CLOSE, json!({ "view": opened["view"] }))
+        .await
+        .unwrap();
+    for path in ["README.md", "linked.md", "old.htm"] {
+        let _ = harness.request(STORY_OPEN, json!({ "path": path })).await;
     }
     let mut changes = harness.subscribe_confirmed(CHANGED, empty()).await.unwrap();
     changes.close().await;

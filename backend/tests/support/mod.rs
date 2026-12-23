@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cloudless_generated_package_backend::router;
-use cloudless_package_sdk::testing::{Harness, HarnessBuilder};
+use cloudless_package_sdk::testing::{Harness, HarnessBuilder, ScriptedCapability};
 use serde_json::{Value, json};
 
 pub fn empty() -> Value {
@@ -21,6 +21,51 @@ pub async fn start(data: &Path) -> Harness {
         .data_directory(data)
         .start()
         .await
+}
+
+/// The Semantic Capability that serves story pages.
+pub const CONTENT_VIEWS: &str = "cloudless.content-views";
+
+/// A scripted content-views double that answers `open` with a fresh view and `close` with
+/// whether that view was open.
+pub fn content_views() -> ScriptedCapability {
+    let state = std::sync::Arc::new(std::sync::Mutex::new((
+        0u32,
+        std::collections::BTreeSet::<String>::new(),
+    )));
+    ScriptedCapability::new().calls(move |method, payload| {
+        let mut state = state.lock().unwrap();
+        match method {
+            "open" => {
+                state.0 += 1;
+                let view = format!("{:032x}", state.0);
+                state.1.insert(view.clone());
+                Ok(json!({
+                    "view": view,
+                    "url": format!(
+                        "cloudless-content://localhost/{view}/{}",
+                        payload["entry"].as_str().unwrap()
+                    ),
+                }))
+            }
+            "close" => Ok(json!({ "closed": state.1.remove(payload["view"].as_str().unwrap()) })),
+            other => panic!("unexpected method {other}"),
+        }
+    })
+}
+
+/// An activated harness on `data` that is granted `cloudless.content-views`, answered by
+/// [`content_views`].
+pub async fn active_with_stories(data: &Path) -> Harness {
+    let mut harness = HarnessBuilder::new(router().into_backend())
+        .package_identity("team.cloudless.markdown-artifacts")
+        .process_minor(1)
+        .data_directory(data)
+        .capability(CONTENT_VIEWS, content_views())
+        .start()
+        .await;
+    harness.activate().await.unwrap();
+    harness
 }
 
 /// An activated harness on `data`.

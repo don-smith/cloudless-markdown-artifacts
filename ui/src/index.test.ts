@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+// @vitest-environment-options {"settings":{"navigation":{"disableChildFrameNavigation":true}}}
 import {
   createFakePackageClient,
   createPackageRequestError,
@@ -16,6 +17,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { PackageContract, UiState } from "./contract.generated";
 import { mount } from "./index";
+import { STORY_MESSAGE } from "./reader/story-navigation";
 
 const ROOT_GET = "markdown-artifacts.root.get";
 const ROOT_SET = "markdown-artifacts.root.set";
@@ -24,6 +26,8 @@ const DOCUMENT_READ = "markdown-artifacts.document.read";
 const UI_STATE_GET = "markdown-artifacts.ui_state.get";
 const UI_STATE_PUT = "markdown-artifacts.ui_state.put";
 const CHANGED = "markdown-artifacts.changed";
+const STORY_OPEN = "markdown-artifacts.story.open";
+const STORY_CLOSE = "markdown-artifacts.story.close";
 const ROOT = { rootId: "0123456789abcdef0123456789abcdef", path: "/home/someone/notes" };
 const ENTRIES = [
   { depth: 0, name: "guides", kind: "folder" },
@@ -52,6 +56,7 @@ function fakeClient(overrides: {
   changes?: boolean;
 } = {}) {
   const files = overrides.files ?? FILES;
+  let opened = 0;
   return createFakePackageClient({
     contract: uiContract,
     requests: {
@@ -67,6 +72,13 @@ function fakeClient(overrides: {
         const text = files[path] ?? "";
         return { text, size: new TextEncoder().encode(text).length, mtime: 1, nextOffset: null };
       },
+      [STORY_OPEN]: (payload: PackageValue) => {
+        const path = (payload as { path: string }).path;
+        opened += 1;
+        const view = opened.toString(16).padStart(32, "0");
+        return { view, url: `cloudless-content://localhost/${view}/${path.slice(path.lastIndexOf("/") + 1)}` };
+      },
+      [STORY_CLOSE]: () => ({}),
       [UI_STATE_GET]: () => ({ state: overrides.remembered ?? null }),
       [UI_STATE_PUT]: (payload: PackageValue) => {
         overrides.saved?.push((payload as Requests[typeof UI_STATE_PUT]["request"]).state);
@@ -698,6 +710,129 @@ describe("live refresh", () => {
     expect(fake.count(DOCUMENT_READ)).toBe(1);
     expect(shell.reports.at(-1)).toBeNull();
 
+    await unmount();
+  });
+});
+
+describe("HTML stories", () => {
+  const STORY_ENTRIES = [...ENTRIES, { depth: 0, name: "Story.html", kind: "html" }];
+  const listing = (revision = 1, entries: readonly PackageValue[] = STORY_ENTRIES) =>
+    ({ revision, entries, nextCursor: null, truncated: false, diagnostics: [] }) as PackageValue;
+  const storyClient = (overrides: Parameters<typeof fakeClient>[0] = {}) =>
+    fakeClient({ rootGet: () => ({ root: ROOT, pickerAvailable: false }), snapshot: () => listing(), ...overrides });
+  const view = (index: number) => index.toString(16).padStart(32, "0");
+  const payloads = (client: ReturnType<typeof fakeClient>, operation: string) =>
+    client.calls.filter((call) => call.operation === operation).map((call) => call.payload);
+
+  function frames(main: () => HTMLElement) {
+    const frame = () => main().querySelector("iframe");
+    const send = (data: unknown, source: MessageEventSource | null = frame()?.contentWindow ?? null) =>
+      window.dispatchEvent(new MessageEvent("message", { data, source }));
+    return { frame, send };
+  }
+
+  it("opens an HTML story in a sandboxed content view and reports it", async () => {
+    const shell = fakeLinks();
+    const client = storyClient();
+    const { unmount, main, row } = setup(client, { links: shell.links });
+    await settle();
+
+    row("Story.html")!.click();
+    await settle();
+
+    expect(payloads(client, STORY_OPEN)).toEqual([{ path: "Story.html" }]);
+    const { frame } = frames(main);
+    expect(frame()?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(frame()?.src).toBe(`cloudless-content://localhost/${view(1)}/Story.html`);
+    expect(main().querySelector(".reader-title")?.textContent).toBe("Story.html");
+    expect(row("Story.html")!.getAttribute("aria-selected")).toBe("true");
+    expect(client.calls.filter(({ operation }) => operation === DOCUMENT_READ)).toHaveLength(0);
+    expect(shell.commits().at(-1)?.target).toEqual(file("Story.html"));
+    await unmount();
+  });
+
+  it("follows a story's relative links through the Shell, and ignores other messages", async () => {
+    const shell = fakeLinks();
+    const { root, unmount, main, row } = setup(storyClient(), { links: shell.links });
+    // A frame has a window only in a document.
+    document.body.append(root.host);
+    await settle();
+    row("Story.html")!.click();
+    await settle();
+    const { send } = frames(main);
+
+    send({ type: STORY_MESSAGE.navigation, href: "guides/a10.md#usage" }, {} as Window);
+    send({ type: STORY_MESSAGE.navigation, href: "guides/a10.md", path: "guides/a10.md" });
+    send({ type: STORY_MESSAGE.navigation, href: "../outside.md" });
+    expect(shell.follows).toEqual([]);
+
+    send({ type: STORY_MESSAGE.navigation, href: "guides/a10.md#usage" });
+    expect(shell.follows).toEqual([`${HREF}/files/guides/a10.md#usage`]);
+    await unmount();
+    root.host.remove();
+  });
+
+  it("without links, opens a story's link here and closes the story's view", async () => {
+    const client = storyClient();
+    const { root, unmount, main, row } = setup(client);
+    document.body.append(root.host);
+    await settle();
+    row("Story.html")!.click();
+    await settle();
+
+    frames(main).send({ type: STORY_MESSAGE.navigation, href: "guides/a10.md" });
+    await settle();
+
+    expect(main().querySelector("article h1")?.textContent).toBe("Ten");
+    expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
+    expect(main().querySelector("iframe")).toBeNull();
+    expect(payloads(client, STORY_CLOSE)).toEqual([{ view: view(1) }]);
+    await unmount();
+    root.host.remove();
+  });
+
+  it("closes the story's view when another file is selected, and on unmount", async () => {
+    const client = storyClient();
+    const { unmount, main, row } = setup(client);
+    await settle();
+    row("Story.html")!.click();
+    await settle();
+    row("README.md")!.click();
+    await settle();
+    expect(payloads(client, STORY_CLOSE)).toEqual([{ view: view(1) }]);
+    expect(main().querySelector("article h1")?.textContent).toBe("Readme");
+
+    row("Story.html")!.click();
+    await settle();
+    expect(main().querySelector("iframe")).not.toBeNull();
+    await unmount();
+    expect(payloads(client, STORY_CLOSE)).toEqual([{ view: view(1) }, { view: view(2) }]);
+  });
+
+  it("opens the story again in place when it changes, without navigating", async () => {
+    const shell = fakeLinks();
+    let snapshot = listing();
+    const client = storyClient({ snapshot: () => snapshot, changes: true });
+    const { unmount, main, row } = setup(client, { links: shell.links });
+    await settle();
+    row("Story.html")!.click();
+    await settle();
+    const reported = shell.reports.length;
+
+    await client.emit(CHANGED, { revision: 1, changedPaths: ["Story.html"], truncated: false });
+    await settle();
+
+    expect(payloads(client, STORY_OPEN)).toEqual([{ path: "Story.html" }, { path: "Story.html" }]);
+    expect(main().querySelector("iframe")?.src).toBe(`cloudless-content://localhost/${view(2)}/Story.html`);
+    expect(payloads(client, STORY_CLOSE)).toEqual([{ view: view(1) }]);
+    expect(shell.reports).toHaveLength(reported);
+
+    snapshot = listing(2, ENTRIES);
+    await client.emit(CHANGED, { revision: 2, changedPaths: ["Story.html"], truncated: false });
+    await settle();
+    expect(main().querySelector('[role="status"]')?.textContent).toBe("This file was removed.");
+    expect(main().querySelector("iframe")).toBeNull();
+    expect(payloads(client, STORY_CLOSE)).toEqual([{ view: view(1) }, { view: view(2) }]);
     await unmount();
   });
 });

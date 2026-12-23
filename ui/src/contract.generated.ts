@@ -31,6 +31,8 @@ export type Root = {
 
 export type RootId = string;
 
+export type StoryView = string;
+
 export type TreeEntry = {
   readonly "depth": number;
   readonly "kind": EntryKind;
@@ -71,6 +73,15 @@ export type PackageContract = {
         readonly "path": FolderPath;
       }; readonly response: {
         readonly "root": Root;
+      } };
+    readonly "markdown-artifacts.story.close": { readonly request: {
+        readonly "view": StoryView;
+      }; readonly response: Record<string, never> };
+    readonly "markdown-artifacts.story.open": { readonly request: {
+        readonly "path": RelativePath;
+      }; readonly response: {
+        readonly "url": string;
+        readonly "view": StoryView;
       } };
     readonly "markdown-artifacts.tree.snapshot": { readonly request: {
         readonly "cursor"?: string;

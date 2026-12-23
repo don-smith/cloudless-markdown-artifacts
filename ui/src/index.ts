@@ -34,6 +34,8 @@ import { PACKAGE_STYLES } from "./styles";
 import { CODE_STYLES } from "./styles/code";
 import { DIAGRAM_STYLES } from "./styles/diagrams";
 import { READER_STYLES } from "./styles/reader";
+import { STORY_STYLES } from "./styles/story";
+import { createStoryView } from "./story-view";
 import { createTreeView } from "./tree-view";
 
 /** The largest remembered UI state this UI sends, in compact JSON bytes. */
@@ -66,6 +68,10 @@ function fileKinds(nodes: readonly TreeNode[], into = new Map<string, DocumentKi
  * button: the tree is listed again in place when its revision moved, and the open document is
  * read again, keeping its scroll position and collapsed sections, when the change names it. None
  * of this navigates, so it adds no Shell history step. An open document that was removed says so.
+ *
+ * An HTML file opens as a story (`story-view.ts`): a sandboxed `cloudless-content:` frame over a
+ * copy the Backend staged. Its relative links are followed like a Markdown document's, and its
+ * content view is closed as soon as anything else takes its place in the main view.
  */
 export function mount(context: PackageMountContext): PackageUnmount {
   if (context.view === "settings") return mountSettings(context);
@@ -74,7 +80,10 @@ export function mount(context: PackageMountContext): PackageUnmount {
   const source = createReaderSource(context.client);
   const mapping = createFolderMapping(context.client);
   const cleanupKit = installPackageUiKit(context.root);
-  const cleanupStyles = adoptPackageStyles(context.root, PACKAGE_STYLES + CODE_STYLES + DIAGRAM_STYLES + READER_STYLES);
+  const cleanupStyles = adoptPackageStyles(
+    context.root,
+    PACKAGE_STYLES + CODE_STYLES + DIAGRAM_STYLES + READER_STYLES + STORY_STYLES,
+  );
 
   const files = document.createElement("div");
   files.className = "files cloudless-stack";
@@ -137,6 +146,19 @@ export function mount(context: PackageMountContext): PackageUnmount {
             links.copyLink({ target: toTarget(path, heading.id), label: copyLabel(path, heading.text) }),
         }),
   });
+  const story = createStoryView({
+    client: context.client,
+    onLink: (path, fragment) => follow(path, fragment),
+    onFocusTree: () => treeView.focus(),
+    onFragment: (path, fragment) => {
+      if (committed === path && story.element.parentElement === view) report(path, fragment);
+    },
+  });
+  /** Shows `nodes` in the main view. A story that is not among them has its view closed. */
+  const present = (...nodes: Node[]): void => {
+    if (!nodes.includes(story.element) && story.current() !== null) story.close();
+    view.replaceChildren(...nodes);
+  };
   const layout = createPanelLayout({
     root: context.root,
     left: [{
@@ -246,7 +268,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
         showRoot(root);
       },
     });
-    view.replaceChildren(
+    present(
       heading("Choose a folder to read"),
       paragraph("Markdown Artifacts lists a folder on this computer and reads its Markdown files. It never changes the folder."),
       prompt.element,
@@ -268,7 +290,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
     filesStatus.textContent = "";
     const alert = paragraph(message, "error");
     alert.setAttribute("role", "alert");
-    view.replaceChildren(alert);
+    present(alert);
   };
 
   const fail = (error: unknown): void => {
@@ -329,7 +351,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
 
   /** The mapped folder with nothing selected. */
   function showRootIntro(root: Root): void {
-    view.replaceChildren(heading(root.path.slice(root.path.lastIndexOf("/") + 1) || root.path), paragraph(root.path, "cloudless-help"));
+    present(heading(root.path.slice(root.path.lastIndexOf("/") + 1) || root.path), paragraph(root.path, "cloudless-help"));
   }
 
   /** A target that names no listed file: say so, and leave nothing selected. */
@@ -339,7 +361,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
     treeView.setSelected(undefined);
     const alert = paragraph("This link names a file that is not in the mapped folder. It may have been moved, renamed or removed.", "error");
     alert.setAttribute("role", "alert");
-    view.replaceChildren(alert);
+    present(alert);
     if (path !== undefined) view.append(paragraph(path, "cloudless-help document-path"));
     report(null);
   }
@@ -362,18 +384,38 @@ export function mount(context: PackageMountContext): PackageUnmount {
     }
     selected = path;
     treeView.setSelected(path);
+    if (kind === "html") {
+      await openStory(ticket, path, fragment, own);
+      return;
+    }
     if (committed === path && reader.element.parentElement === view) {
       if (fragment !== undefined) reader.reveal(fragment);
       report(path, fragment !== undefined && reader.hasFragment(fragment) ? fragment : undefined);
       return;
     }
     committed = undefined;
-    if (reader.element.parentElement !== view) view.replaceChildren(reader.element);
+    if (reader.element.parentElement !== view) present(reader.element);
     report(null);
     const outcome = await reader.open(path, kind, { ...(fragment === undefined ? {} : { fragment }), signal: own });
     if (outcome === "superseded" || ticket !== navigation || unmounted) return;
     committed = path;
     report(path, fragment !== undefined && reader.hasFragment(fragment) ? fragment : undefined);
+  }
+
+  /** Opens `path` as a story, at `fragment`; `navigate` for an HTML file. */
+  async function openStory(ticket: number, path: string, fragment: string | undefined, signal: AbortSignal): Promise<void> {
+    if (committed === path && story.element.parentElement === view) {
+      if (fragment !== undefined) story.reveal(fragment);
+      report(path, fragment);
+      return;
+    }
+    committed = undefined;
+    if (story.element.parentElement !== view) present(story.element);
+    report(null);
+    const outcome = await story.open(path, { ...(fragment === undefined ? {} : { fragment }), signal });
+    if (outcome === "superseded" || ticket !== navigation || unmounted) return;
+    committed = path;
+    report(path, fragment);
   }
 
   /** The Shell's navigation handler: completes once the target's presentation is committed. */
@@ -461,10 +503,15 @@ export function mount(context: PackageMountContext): PackageUnmount {
     }
     // A navigation on its way reads the file anyway.
     const open = committed;
-    if (open === undefined || reader.element.parentElement !== view) return;
+    const storyShown = story.element.parentElement === view;
+    if (open === undefined || (reader.element.parentElement !== view && !storyShown)) return;
     const kind = kinds.get(open);
     if (kind === undefined) {
       showRemoved(open);
+      return;
+    }
+    if (storyShown) {
+      if (change.all || change.paths.has(open)) await story.open(open, { preserve: true, signal: pending.signal });
       return;
     }
     if (change.all || change.paths.has(open)) {
@@ -479,7 +526,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
     treeView.setSelected(undefined);
     const notice = paragraph("This file was removed.", "error");
     notice.setAttribute("role", "status");
-    view.replaceChildren(notice, paragraph(path, "cloudless-help document-path"));
+    present(notice, paragraph(path, "cloudless-help document-path"));
     report(null);
   }
 
@@ -536,6 +583,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
     const saved = remembered.close();
     prompt?.dispose();
     reader.dispose();
+    story.dispose();
     treeView.dispose();
     layout.dispose();
     cleanupStyles();

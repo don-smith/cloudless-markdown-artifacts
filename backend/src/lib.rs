@@ -10,6 +10,8 @@
 //! `tree.snapshot` or rescan after the folder is mapped, and paged to the UI. Text files are read
 //! in chunks and listed images whole ([`read`]). While a folder is mapped and the Package is
 //! active, a watcher and a periodic rescan keep the index current and send `changed` ([`watch`]).
+//! An HTML story is staged into the Package Data Directory and shown through a
+//! `cloudless.content-views` view ([`story`]).
 
 pub mod index;
 pub mod paths;
@@ -17,12 +19,16 @@ pub mod picker;
 pub mod picker_helper;
 pub mod read;
 pub mod root;
+pub mod story;
 pub mod watch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use cloudless_package_sdk::capabilities::content_views::{
+    ContentFile, ContentSource, ContentViews,
+};
 use cloudless_package_sdk::{
     BackendError, Context, Empty, EventSubscription, Router, event_channel,
 };
@@ -34,6 +40,7 @@ pub use paths::{NOT_FOUND, OUTSIDE_ROOT};
 pub use picker::{PICKER_BUSY, PICKER_FAILED, PICKER_UNAVAILABLE};
 pub use read::{INVALID_OFFSET, NOT_TEXT, TOO_LARGE};
 pub use root::{ROOT_INVALID, ROOT_NOT_SET, ROOT_UNAVAILABLE, STORAGE_FAILED};
+pub use story::STORY_UNAVAILABLE;
 
 /// Reads the mapped folder, if any, and whether a native folder chooser is available.
 pub const ROOT_GET: &str = "markdown-artifacts.root.get";
@@ -47,6 +54,10 @@ pub const TREE_SNAPSHOT: &str = "markdown-artifacts.tree.snapshot";
 pub const DOCUMENT_READ: &str = "markdown-artifacts.document.read";
 /// Reads one image in the mapped folder as a `data:` URL.
 pub const ASSET_READ: &str = "markdown-artifacts.asset.read";
+/// Stages an HTML story and opens a content view over it.
+pub const STORY_OPEN: &str = "markdown-artifacts.story.open";
+/// Closes a story's content view.
+pub const STORY_CLOSE: &str = "markdown-artifacts.story.close";
 /// Opens the native folder chooser; one event, the chosen path or a cancellation.
 pub const PICKER_CHOOSE: &str = "markdown-artifacts.picker.choose";
 /// Reports changes in the mapped folder.
@@ -122,6 +133,36 @@ pub struct State {
     /// Serializes writes to `root.json`, whose temporary file name is fixed.
     writes: tokio::sync::Mutex<()>,
     picker: picker::Picker,
+    /// The story views this activation opened, and serializes staging, opening and pruning.
+    stories: tokio::sync::Mutex<StoryViews>,
+}
+
+/// The most views the Host keeps open for one process generation; opening another closes the
+/// least recently opened.
+const MAX_OPEN_VIEWS: usize = 32;
+
+/// Which staged folder each open story view serves, oldest first.
+#[derive(Default)]
+struct StoryViews {
+    open: VecDeque<(String, String)>,
+}
+
+impl StoryViews {
+    fn opened(&mut self, view: String, name: String) {
+        // The Host closes its least recently opened view past its bound; so does this record.
+        while self.open.len() >= MAX_OPEN_VIEWS {
+            self.open.pop_front();
+        }
+        self.open.push_back((view, name));
+    }
+
+    fn closed(&mut self, view: &str) {
+        self.open.retain(|(open, _)| open != view);
+    }
+
+    fn names(&self) -> BTreeSet<String> {
+        self.open.iter().map(|(_, name)| name.clone()).collect()
+    }
 }
 
 /// What the handlers and the watch worker share: the mapped folder, its index and its changes.
@@ -272,6 +313,24 @@ struct DocumentReadRequest {
 #[serde(deny_unknown_fields)]
 struct AssetReadRequest {
     path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoryOpenRequest {
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct StoryOpenResponse {
+    view: String,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoryCloseRequest {
+    view: String,
 }
 
 async fn root_get(context: Context<State>, _: Empty) -> Result<RootGetResponse, BackendError> {
@@ -430,6 +489,103 @@ async fn asset_read(
         .await
 }
 
+/// The content-views client for this generation, or `story_unavailable` without the grant.
+fn content_views(context: &Context<State>) -> Result<ContentViews, BackendError> {
+    ContentViews::from_initialization(context.initialization(), context.capabilities().clone())
+        .map_err(|_| {
+            BackendError::new(
+                STORY_UNAVAILABLE,
+                false,
+                serde_json::json!({ "reason": "content_views_unavailable" }),
+            )
+        })
+}
+
+/// A content-views failure, as `story_unavailable` with the Host's code as the reason.
+/// Cancellation stays cancellation.
+fn view_failure(error: BackendError) -> BackendError {
+    if error.code() == "cancelled" {
+        return error;
+    }
+    BackendError::new(
+        STORY_UNAVAILABLE,
+        error.retryable(),
+        serde_json::json!({ "reason": error.code() }),
+    )
+}
+
+/// Removes staged copies no open view uses, past the most recent few. A failure leaves them for
+/// the next prune.
+async fn prune_stories(context: &Context<State>, open: BTreeSet<String>) {
+    let data_directory = context.state().data_directory.clone();
+    let _ = context
+        .blocking(move |_| {
+            let _ = story::prune(&data_directory, &open, story::KEEP_STAGED);
+            Ok(())
+        })
+        .await;
+}
+
+async fn story_open(
+    context: Context<State>,
+    request: StoryOpenRequest,
+) -> Result<StoryOpenResponse, BackendError> {
+    let record = context.state().shared.record()?;
+    paths::check_relative(&request.path).map_err(paths::PathRefusal::error)?;
+    let views = content_views(&context)?;
+    let state = context.state().clone();
+    let mut stories = state.stories.lock().await;
+    let data_directory = state.data_directory.clone();
+    let staged = context
+        .blocking(move |cancel| {
+            let root = root::open(&record)?;
+            story::stage(
+                &root,
+                &request.path,
+                &data_directory,
+                &story::Limits::HOST,
+                cancel,
+            )
+        })
+        .await?;
+    let files: Vec<ContentFile> = staged
+        .files
+        .iter()
+        .map(|file| ContentFile {
+            path: file.path.clone(),
+            sha256: file.sha256.clone(),
+            size: file.size,
+            source: ContentSource::File {
+                path: file.source.clone(),
+            },
+        })
+        .collect();
+    let opened = views
+        .open(&staged.entry, &files)
+        .await
+        .map_err(view_failure)?;
+    stories.opened(opened.view.clone(), staged.name);
+    prune_stories(&context, stories.names()).await;
+    Ok(StoryOpenResponse {
+        view: opened.view,
+        url: opened.url,
+    })
+}
+
+/// Closes a story's view. A view that already ended is not an error.
+async fn story_close(
+    context: Context<State>,
+    request: StoryCloseRequest,
+) -> Result<Empty, BackendError> {
+    let state = context.state().clone();
+    let mut stories = state.stories.lock().await;
+    stories.closed(&request.view);
+    let views = content_views(&context)?;
+    views.close(&request.view).await.map_err(view_failure)?;
+    prune_stories(&context, stories.names()).await;
+    Ok(Empty {})
+}
+
 async fn picker_choose(
     context: Context<State>,
     _: Empty,
@@ -497,6 +653,7 @@ async fn activate(
         worker,
         writes: tokio::sync::Mutex::new(()),
         picker: picker::Picker::default(),
+        stories: tokio::sync::Mutex::default(),
     })
 }
 
@@ -524,6 +681,8 @@ pub fn router() -> Router<State> {
     .request(TREE_SNAPSHOT, tree_snapshot)
     .request(DOCUMENT_READ, document_read)
     .request(ASSET_READ, asset_read)
+    .request(STORY_OPEN, story_open)
+    .request(STORY_CLOSE, story_close)
     .subscription(PICKER_CHOOSE, picker_choose)
     .subscription(CHANGED, changed)
     .request(

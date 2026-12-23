@@ -159,6 +159,7 @@ name = "cloudless-generated-package-backend"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "cloudless-package-contract",
  "cloudless-package-sdk",
  "getrandom 0.4.3",
  "ignore",
@@ -168,6 +169,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
