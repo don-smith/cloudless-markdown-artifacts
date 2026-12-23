@@ -1,18 +1,17 @@
-//! The Backend through the SDK harness: no frames, a real directory, real persistence.
+//! The Backend through the SDK harness: no frames, a real directory, real activation state.
 
 use std::path::Path;
 
 use cloudless_generated_package_backend::{
-    MAX_LAYOUT_PANELS, READ, UI_STATE_GET, UI_STATE_PUT, UI_STATE_TOO_LARGE, router,
+    ASSET_READ, CHANGED, DOCUMENT_READ, MAX_LAYOUT_PANELS, MAX_REMEMBERED_DOCUMENTS, PICKER_CHOOSE,
+    ROOT_CLEAR, ROOT_GET, ROOT_NOT_SET, ROOT_SET, TREE_SNAPSHOT, UI_STATE_GET, UI_STATE_PUT,
+    UI_STATE_TOO_LARGE, router,
 };
 use cloudless_package_sdk::testing::{Harness, HarnessBuilder, assert_router_matches_contract};
 
-// Token substitution changes the literal width, so rustfmt must leave this declaration stable.
-#[rustfmt::skip]
-const EXPECTED_DISPLAY_NAME: &str = "Markdown Artifacts";
-
 const UNKNOWN: &str = "markdown-artifacts.unknown";
-const GREETING: &str = "Hello from markdown-artifacts";
+/// The scaffold's greeting request, which the reader contract replaces.
+const SCAFFOLD_READ: &str = "markdown-artifacts.read";
 
 fn empty() -> serde_json::Value {
     serde_json::json!({})
@@ -26,24 +25,43 @@ async fn start(directory: &Path) -> Harness {
         .await
 }
 
+/// Every reader request, with a payload its contract schema accepts.
+fn reader_requests() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (ROOT_GET, empty()),
+        (ROOT_SET, serde_json::json!({ "path": "/tmp/notes" })),
+        (ROOT_CLEAR, empty()),
+        (TREE_SNAPSHOT, empty()),
+        (
+            TREE_SNAPSHOT,
+            serde_json::json!({ "revision": 3, "cursor": "c1" }),
+        ),
+        (
+            DOCUMENT_READ,
+            serde_json::json!({ "path": "notes/a.md", "offset": 0 }),
+        ),
+        (ASSET_READ, serde_json::json!({ "path": "images/a.png" })),
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_greets_and_counts_reads_in_the_data_directory() {
+async fn every_reader_request_answers_root_not_set_until_a_folder_is_mapped() {
     let directory = tempfile::tempdir().unwrap();
     let mut harness = start(directory.path()).await;
 
-    let inactive = harness.request(READ, empty()).await.unwrap_err();
+    let inactive = harness.request(ROOT_GET, empty()).await.unwrap_err();
     assert_eq!(inactive.code(), "package.not_active");
 
     harness.activate().await.unwrap();
 
-    let first = harness.request(READ, empty()).await.unwrap();
-    assert_eq!(first["message"], GREETING);
-    assert_eq!(first["displayName"], EXPECTED_DISPLAY_NAME);
-    assert_eq!(first["readCount"], 1);
+    for (operation, payload) in reader_requests() {
+        let refused = harness.request(operation, payload).await.unwrap_err();
+        assert_eq!(refused.code(), ROOT_NOT_SET, "{operation}");
+        assert!(!refused.retryable(), "{operation}");
+    }
 
-    let second = harness.request(READ, empty()).await.unwrap();
-    assert_eq!(second["readCount"], 2);
-
+    let scaffold = harness.request(SCAFFOLD_READ, empty()).await.unwrap_err();
+    assert_eq!(scaffold.code(), "package.unknown_operation");
     let unknown = harness.request(UNKNOWN, empty()).await.unwrap_err();
     assert_eq!(unknown.code(), "package.unknown_operation");
     assert!(!unknown.retryable());
@@ -52,21 +70,37 @@ async fn read_greets_and_counts_reads_in_the_data_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_count_survives_a_new_process_generation() {
+async fn every_reader_subscription_ends_with_root_not_set_until_a_folder_is_mapped() {
     let directory = tempfile::tempdir().unwrap();
-    let mut first = start(directory.path()).await;
-    first.activate().await.unwrap();
-    first.request(READ, empty()).await.unwrap();
-    first.request(READ, empty()).await.unwrap();
-    first.shutdown().await.unwrap();
+    let mut harness = start(directory.path()).await;
+    harness.activate().await.unwrap();
 
-    // A new process generation on the same Package Data Directory continues where it left off.
-    let mut second = start(directory.path()).await;
-    second.recover().await.unwrap();
-    let third = second.request(READ, empty()).await.unwrap();
-    assert_eq!(third["readCount"], 3);
+    for operation in [PICKER_CHOOSE, CHANGED] {
+        let mut subscription = harness.subscribe(operation, empty()).await.unwrap();
+        let ended = subscription
+            .next_event()
+            .await
+            .expect("the subscription ends with a terminal error")
+            .unwrap_err();
+        assert_eq!(ended.code(), ROOT_NOT_SET, "{operation}");
+        assert!(!ended.retryable(), "{operation}");
+    }
 
-    second.shutdown().await.unwrap();
+    harness.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_written_to_the_data_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = start(directory.path()).await;
+    harness.activate().await.unwrap();
+    for (operation, payload) in reader_requests() {
+        let _ = harness.request(operation, payload).await;
+    }
+    harness.shutdown().await.unwrap();
+
+    let entries: Vec<_> = std::fs::read_dir(directory.path()).unwrap().collect();
+    assert!(entries.is_empty(), "{entries:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -79,7 +113,9 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
     assert_eq!(empty_state, serde_json::json!({ "state": null }));
 
     let state = serde_json::json!({
-        "layout": { "items": { "width": 300, "collapsed": true } }
+        "layout": { "files": { "width": 300, "collapsed": true } },
+        "collapsedHeadings": { "notes/a.md": ["intro", "usage-2"], "b.md": [] },
+        "frontMatterOpen": false
     });
     let stored = first
         .request(UI_STATE_PUT, serde_json::json!({ "state": state }))
@@ -98,7 +134,7 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
         .unwrap_err();
     assert_eq!(unknown_field.code(), "package.invalid_payload");
 
-    let too_many: serde_json::Map<String, serde_json::Value> = (0..=MAX_LAYOUT_PANELS)
+    let too_many_panels: serde_json::Map<String, serde_json::Value> = (0..=MAX_LAYOUT_PANELS)
         .map(|index| {
             (
                 format!("panel-{index}"),
@@ -106,15 +142,21 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
             )
         })
         .collect();
-    let refused = first
-        .request(
-            UI_STATE_PUT,
-            serde_json::json!({ "state": { "layout": too_many } }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), UI_STATE_TOO_LARGE);
-    assert!(!refused.retryable());
+    let too_many_documents: serde_json::Map<String, serde_json::Value> = (0
+        ..=MAX_REMEMBERED_DOCUMENTS)
+        .map(|index| (format!("doc-{index}.md"), serde_json::json!(["a"])))
+        .collect();
+    for oversized in [
+        serde_json::json!({ "layout": too_many_panels }),
+        serde_json::json!({ "collapsedHeadings": too_many_documents }),
+    ] {
+        let refused = first
+            .request(UI_STATE_PUT, serde_json::json!({ "state": oversized }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), UI_STATE_TOO_LARGE);
+        assert!(!refused.retryable());
+    }
     let unchanged = first.request(UI_STATE_GET, empty()).await.unwrap();
     assert_eq!(unchanged["state"], state);
     first.shutdown().await.unwrap();
@@ -128,7 +170,7 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
 }
 
 #[test]
-fn router_matches_the_ui_contract() {
+fn router_matches_contract() {
     assert_router_matches_contract(
         &router().operations(),
         include_str!("../../ui-contract.json"),

@@ -33,7 +33,7 @@ Package UI
 
 `ui-contract.json` defines the requests that may cross this path. Treat it as the shared boundary between the UI and Backend. Change the contract before implementing a new request on either side.
 
-The current foundation proves this path with `markdown-artifacts.read`, and remembers its panel layout with `markdown-artifacts.ui_state.get` and `markdown-artifacts.ui_state.put`. It has one Backend, one bundled ESM UI entrypoint, one UI contract, no UI assets, no subscriptions, and no Semantic Capabilities. It targets `aarch64-apple-darwin`.
+The contract declares the reader's operations: `root.get`, `root.set`, `root.clear`, `tree.snapshot`, `document.read` and `asset.read`, the subscriptions `picker.choose` and `changed`, and `ui_state.get` and `ui_state.put` for remembered UI state, all under `markdown-artifacts.`. Until a folder can be mapped, every reader operation answers `markdown-artifacts.root_not_set`. The Package has one bundled ESM UI entrypoint with a main view and a `settings` view, one UI contract, no UI assets, and no Semantic Capabilities. The source manifest declares Backends for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`; each build assembles only the native one.
 
 ## Project map
 
@@ -48,7 +48,9 @@ The current foundation proves this path with `markdown-artifacts.read`, and reme
 | `ui/src/styles.ts` | Holds this Package's CSS, adopted into the mount and removed on unmount. |
 | `ui/src/contract.generated.ts` | Generated request and response types. Regenerate it; never edit it. |
 | `ui/src/index.test.ts` | Exercises UI behavior with the UI SDK's fake Package client. |
-| `scripts/assemble-package.mjs` | Assembles final Backend, UI, contract, and manifest bytes into `dist/`. |
+| `scripts/targets.mjs` | Selects the native Backend target and refuses any other. |
+| `scripts/build-package.mjs` | Builds the native target (`npm run build`), with the Linux folder chooser unless `npm run build:headless`. |
+| `scripts/assemble-package.mjs` | Assembles the native Backend, UI, contract, and manifest bytes into `dist/`. |
 | `scripts/validate-dist.mjs` | Applies Package Admission's rules to `dist/` and smoke-launches the Backend. |
 | `scripts/verify-vendor.mjs` | Fails when a vendored SDK file no longer matches recorded provenance. |
 | `vendor/cloudless/` | Contains the generated copies of the Package Process Protocol and SDK source used by this project. |
@@ -133,7 +135,7 @@ Adopt Package CSS with `adoptPackageStyles(context.root, ...)` and drop it in th
 
 ### Panels and remembered UI state
 
-The UI lays out one left panel, Items, beside the main view with the UI SDK's `createPanelLayout`, styled by `installPackageUiKit`. Every Package panel collapses to a strip, expands on a strip click, resizes by pointer and keyboard, and overlays the main view in a narrow frame. Add panels with more `PanelSpec` entries rather than writing your own resize or collapse code.
+The UI lays out one left panel, Files, beside the main view with the UI SDK's `createPanelLayout`, styled by `installPackageUiKit`. Every Package panel collapses to a strip, expands on a strip click, resizes by pointer and keyboard, and overlays the main view in a narrow frame. Add panels with more `PanelSpec` entries rather than writing your own resize or collapse code.
 
 The layout is plain data the Package owns. `createRememberedState` saves it, debounced and size-bounded, through `markdown-artifacts.ui_state.put`, and the UI restores it from `markdown-artifacts.ui_state.get` after mount. The Backend keeps that state in activation memory only, so it survives a Package switch but not a restart. To remember more, such as a selection, add an optional field to `uiState` in `ui-contract.json` and to `UiState` in the Backend. A non-null `context.links.initialTarget` still wins over a remembered selection. Read the vendored UI SDK README for the panel, remembered-state and inline copy link APIs.
 
@@ -167,7 +169,7 @@ Package source, trust, Workspace enablement, synchronization, sharing, networkin
 
 Do not edit `dist/` after assembly. Any byte change makes the manifest declaration stale.
 
-The foundation assembler copies one Backend executable, `ui/dist/index.js`, and `ui-contract.json`. The manifest declares no assets. Keep the UI inside the single ESM bundle unless the product needs a different artifact shape.
+The assembler copies the native target's Backend executable, `ui/dist/index.js`, and `ui-contract.json`. The manifest declares no assets. Keep the UI inside the single ESM bundle unless the product needs a different artifact shape.
 
 If you add UI assets, another Backend, or another target platform, update all of the following together:
 

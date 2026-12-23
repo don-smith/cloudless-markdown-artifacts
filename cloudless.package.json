@@ -4,18 +4,27 @@
   "version": "1.0.0",
   "presentation": {
     "displayName": "Markdown Artifacts",
-    "description": "Describe what this Package does for a Workspace."
+    "description": "Read Markdown artifacts from a folder on this computer."
   },
   "protocol": { "major": 1, "minMinor": 0, "maxMinor": 1 },
-  "backends": [{
-    "target": "aarch64-apple-darwin",
-    "path": "backend/cloudless-generated-package-backend-aarch64-apple-darwin",
-    "size": 0,
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-  }],
+  "backends": [
+    {
+      "target": "aarch64-apple-darwin",
+      "path": "backend/cloudless-generated-package-backend-aarch64-apple-darwin",
+      "size": 0,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "path": "backend/cloudless-generated-package-backend-x86_64-unknown-linux-gnu",
+      "size": 0,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
   "ui": {
     "entrypoint": { "path": "ui/index.js", "size": 0, "sha256": "0000000000000000000000000000000000000000000000000000000000000000" },
     "assets": [],
+    "views": ["settings"],
     "contract": { "path": "ui/contract.json", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
   },
   "capabilities": []

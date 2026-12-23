@@ -36,12 +36,123 @@
       "properties": {
         "layout": {
           "$ref": "#/$defs/panelLayout"
+        },
+        "collapsedHeadings": {
+          "type": "object",
+          "maxProperties": 50,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "pattern": "^[^/]"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/$defs/headingId"
+            }
+          }
+        },
+        "frontMatterOpen": {
+          "type": "boolean"
         }
       }
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[^/]"
+    },
+    "folderPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "rootId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "root": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rootId",
+        "path"
+      ],
+      "properties": {
+        "rootId": {
+          "$ref": "#/$defs/rootId"
+        },
+        "path": {
+          "$ref": "#/$defs/folderPath"
+        }
+      }
+    },
+    "entryKind": {
+      "enum": [
+        "folder",
+        "markdown",
+        "html",
+        "text",
+        "image"
+      ]
+    },
+    "treeEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "depth",
+        "name",
+        "kind"
+      ],
+      "properties": {
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2048
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "kind": {
+          "$ref": "#/$defs/entryKind"
+        }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^markdown-artifacts\\.[a-z][a-z0-9_]{0,63}$"
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 512
+        }
+      }
+    },
+    "headingId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
     }
   },
   "requests": {
-    "markdown-artifacts.read": {
+    "markdown-artifacts.root.get": {
       "request": {
         "type": "object",
         "properties": {},
@@ -49,24 +160,217 @@
       },
       "response": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
-          "message",
-          "displayName",
-          "readCount"
+          "root",
+          "pickerAvailable"
         ],
         "properties": {
-          "message": {
-            "type": "string"
+          "root": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/root"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
-          "displayName": {
-            "type": "string"
-          },
-          "readCount": {
-            "type": "integer",
-            "minimum": 1
+          "pickerAvailable": {
+            "type": "boolean"
           }
-        },
+        }
+      }
+    },
+    "markdown-artifacts.root.set": {
+      "request": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/folderPath"
+          }
+        }
+      },
+      "response": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "root"
+        ],
+        "properties": {
+          "root": {
+            "$ref": "#/$defs/root"
+          }
+        }
+      }
+    },
+    "markdown-artifacts.root.clear": {
+      "request": {
+        "type": "object",
+        "properties": {},
         "additionalProperties": false
+      },
+      "response": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    "markdown-artifacts.tree.snapshot": {
+      "request": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "$ref": "#/$defs/revision"
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
+      },
+      "response": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "entries",
+          "nextCursor",
+          "truncated",
+          "diagnostics"
+        ],
+        "properties": {
+          "revision": {
+            "$ref": "#/$defs/revision"
+          },
+          "entries": {
+            "type": "array",
+            "maxItems": 16384,
+            "items": {
+              "$ref": "#/$defs/treeEntry"
+            }
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "diagnostics": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/$defs/diagnostic"
+            }
+          }
+        }
+      }
+    },
+    "markdown-artifacts.document.read": {
+      "request": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "offset"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/relativePath"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10485760
+          }
+        }
+      },
+      "response": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "text",
+          "size",
+          "mtime",
+          "nextOffset"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 196608
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10485760
+          },
+          "mtime": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "nextOffset": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10485760
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "markdown-artifacts.asset.read": {
+      "request": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/relativePath"
+          }
+        }
+      },
+      "response": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "dataUrl",
+          "size"
+        ],
+        "properties": {
+          "dataUrl": {
+            "type": "string",
+            "maxLength": 245760,
+            "pattern": "^data:image/(png|jpeg|gif|webp|avif|bmp|svg\\+xml);base64,[A-Za-z0-9+/]*={0,2}$"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 184320
+          }
+        }
       }
     },
     "markdown-artifacts.ui_state.get": {
@@ -115,5 +419,72 @@
       }
     }
   },
-  "subscriptions": {}
+  "subscriptions": {
+    "markdown-artifacts.picker.choose": {
+      "request": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "event": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/folderPath"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cancelled"
+            ],
+            "properties": {
+              "cancelled": {
+                "const": true
+              }
+            }
+          }
+        ]
+      }
+    },
+    "markdown-artifacts.changed": {
+      "request": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "event": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "changedPaths",
+          "truncated"
+        ],
+        "properties": {
+          "revision": {
+            "$ref": "#/$defs/revision"
+          },
+          "changedPaths": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/$defs/relativePath"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
 }

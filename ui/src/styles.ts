@@ -9,10 +9,10 @@ export const PACKAGE_STYLES = `
     background: var(--cloudless-color-background);
     font-family: var(--cloudless-font-body);
   }
-  .items { padding: .75rem; }
-  .items p { margin: 0; }
-  article { display: grid; align-content: start; gap: .7rem; padding: 1rem; }
-  h1, p { margin: 0; }
-  .reads { color: var(--cloudless-color-text-muted); }
+  .files { padding: .75rem; }
+  .files p { margin: 0; overflow-wrap: anywhere; }
+  .reader { padding: 1rem; }
+  .reader h1, .reader p { margin: 0; }
+  .reader button { align-self: flex-start; }
   .error { color: var(--cloudless-color-danger); font-family: var(--cloudless-font-mono); }
 `;
