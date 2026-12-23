@@ -13,5 +13,8 @@
     "validate:dist": "node scripts/validate-dist.mjs",
     "check:vendor": "node scripts/verify-vendor.mjs",
     "test": "npm run validate && npm run check:vendor && cargo test --workspace --locked && npm --workspace generated-package-ui test && node --test scripts/targets.test.mjs scripts/assemble-package.test.mjs scripts/build-package.test.mjs"
+  },
+  "overrides": {
+    "katex": "0.18.11"
   }
 }

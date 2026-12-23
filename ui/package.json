@@ -6,16 +6,21 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "typecheck": "cloudless-contract-types --contract ../ui-contract.json --out src/contract.generated.ts --type-name PackageContract --check && tsc --noEmit",
-    "lint": "eslint src vite.config.ts",
+    "typecheck": "cloudless-contract-types --contract ../ui-contract.json --out src/contract.generated.ts --type-name PackageContract --check && tsc --noEmit && tsc --noEmit -p csp-harness",
+    "lint": "eslint src vite.config.ts csp-harness playwright.config.ts",
     "test": "vitest run",
-    "contract-types": "cloudless-contract-types --contract ../ui-contract.json --out src/contract.generated.ts --type-name PackageContract"
+    "contract-types": "cloudless-contract-types --contract ../ui-contract.json --out src/contract.generated.ts --type-name PackageContract",
+    "test:csp": "playwright test --config playwright.config.ts"
   },
   "dependencies": {
-    "@cloudless/package-ui-sdk": "file:../../vendor/cloudless/package-ui-sdk"
+    "@cloudless/package-ui-sdk": "file:../../vendor/cloudless/package-ui-sdk",
+    "mermaid": "11.17.2",
+    "shiki": "4.4.3"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
+    "@playwright/test": "1.62.1",
+    "@types/node": "24.13.3",
     "eslint": "10.10.0",
     "happy-dom": "20.8.3",
     "typescript": "6.0.3",
