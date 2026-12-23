@@ -26,6 +26,7 @@ import {
   ROOT_NOT_SET,
   ROOT_UNAVAILABLE,
   type DocumentKind,
+  type ReaderChange,
   type ReaderTree,
   type TreeNode,
 } from "./source";
@@ -60,6 +61,11 @@ function fileKinds(nodes: readonly TreeNode[], into = new Map<string, DocumentKi
  * committed document or heading is reported as the current resource, so Shell Back and Forward
  * move between them, relative links are followed through the Shell, and headings offer copy
  * links. Without it, relative links open here and nothing is reported.
+ *
+ * While a folder is listed, `markdown-artifacts.changed` keeps it current without a Refresh
+ * button: the tree is listed again in place when its revision moved, and the open document is
+ * read again, keeping its scroll position and collapsed sections, when the change names it. None
+ * of this navigates, so it adds no Shell history step. An open document that was removed says so.
  */
 export function mount(context: PackageMountContext): PackageUnmount {
   if (context.view === "settings") return mountSettings(context);
@@ -154,6 +160,13 @@ export function mount(context: PackageMountContext): PackageUnmount {
   let unmounted = false;
   let prompt: FolderForm | undefined;
   let currentRoot: Root | undefined;
+  /** The revision of the tree shown. */
+  let shownRevision: number | undefined;
+  /** The open `changed` subscription: resolves with its close, or undefined without one. */
+  let changes: Promise<(() => Promise<void>) | undefined> | undefined;
+  /** Changes not yet applied, merged. */
+  let queued: { revision: number; paths: Set<string>; all: boolean } | undefined;
+  let refreshing = false;
 
   /**
    * Whether the mapped folder's files are known: a navigation waits while they are `pending`, and
@@ -208,8 +221,17 @@ export function mount(context: PackageMountContext): PackageUnmount {
     collapseAll.disabled = !shown;
   };
 
+  /** Stops listening for changes. */
+  const stopChanges = (): void => {
+    const closing = changes;
+    changes = undefined;
+    queued = undefined;
+    void closing?.then((close) => close?.()).catch(() => undefined);
+  };
+
   /** The first-run prompt: no folder is mapped yet. */
   const showFirstRun = (pickerAvailable: boolean): void => {
+    stopChanges();
     setListing("unlisted");
     setTreeShown(false);
     diagnostics.hidden = true;
@@ -377,23 +399,104 @@ export function mount(context: PackageMountContext): PackageUnmount {
     report(null);
   }
 
+  /** Shows `tree` in the Files panel, keeping its expansion, cursor and filter. */
+  function showTree(tree: ReaderTree): void {
+    shownRevision = tree.revision;
+    filesStatus.textContent = tree.nodes.length === 0 ? "This folder has no files to read." : "";
+    kinds = fileKinds(tree.nodes);
+    treeView.setTree(tree.nodes);
+    setTreeShown(tree.nodes.length > 0);
+    showDiagnostics(tree);
+  }
+
+  /**
+   * Listens for changes before the first listing, so none made after it is missed. A Backend
+   * without the subscription still lists; it only does not refresh.
+   */
+  function listenForChanges(): Promise<unknown> {
+    changes ??= source.onChanged(onChange).catch(() => undefined);
+    return changes;
+  }
+
+  function onChange(change: ReaderChange): void {
+    if (unmounted || changes === undefined) return;
+    const next = queued ?? { revision: change.revision, paths: new Set<string>(), all: false };
+    next.revision = change.revision;
+    next.all ||= change.truncated;
+    for (const path of change.changedPaths) next.paths.add(path);
+    queued = next;
+    void applyChanges();
+  }
+
+  /** Applies queued changes one at a time, once the tree is listed. */
+  async function applyChanges(): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      while (queued !== undefined && listing === "listed" && !unmounted) {
+        const change = queued;
+        queued = undefined;
+        await refresh(change);
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  /** Brings the tree and the open document up to date with one merged change. */
+  async function refresh(change: { revision: number; paths: Set<string>; all: boolean }): Promise<void> {
+    if (change.all || change.revision !== shownRevision) {
+      let tree: ReaderTree;
+      try {
+        tree = await source.tree(pending.signal);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      if (unmounted || listing !== "listed") return;
+      const focused = context.root.activeElement;
+      const treeFocused = focused !== null && treeView.element.contains(focused);
+      showTree(tree);
+      if (treeFocused) treeView.focus();
+    }
+    // A navigation on its way reads the file anyway.
+    const open = committed;
+    if (open === undefined || reader.element.parentElement !== view) return;
+    const kind = kinds.get(open);
+    if (kind === undefined) {
+      showRemoved(open);
+      return;
+    }
+    if (change.all || change.paths.has(open)) {
+      await reader.open(open, kind, { preserve: true, signal: pending.signal });
+    }
+  }
+
+  /** The open document is no longer listed. */
+  function showRemoved(path: string): void {
+    selected = undefined;
+    committed = undefined;
+    treeView.setSelected(undefined);
+    const notice = paragraph("This file was removed.", "error");
+    notice.setAttribute("role", "status");
+    view.replaceChildren(notice, paragraph(path, "cloudless-help document-path"));
+    report(null);
+  }
+
   function showRoot(root: Root): void {
     currentRoot = root;
     setListing("pending");
     filesStatus.textContent = "Loading files…";
     showRootIntro(root);
-    void source
-      .tree(pending.signal)
+    void listenForChanges()
+      .then(() => source.tree(pending.signal))
       .then((tree) => {
         if (unmounted) return;
-        filesStatus.textContent = tree.nodes.length === 0 ? "This folder has no files to read." : "";
-        kinds = fileKinds(tree.nodes);
-        treeView.setTree(tree.nodes);
+        showTree(tree);
         if (selected !== undefined) treeView.setSelected(selected);
-        setTreeShown(tree.nodes.length > 0);
-        showDiagnostics(tree);
         if (selected === undefined && !awaitingTarget) view.append(paragraph("Select a file to read it."));
         setListing("listed");
+        void applyChanges();
       })
       .catch(fail);
   }
@@ -427,6 +530,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
     unmounted = true;
     cleanupNavigate?.();
     pending.abort();
+    stopChanges();
     setListing("unlisted");
     // Send a pending layout change before the mount goes away, so a Package switch keeps it.
     const saved = remembered.close();

@@ -18,6 +18,7 @@ getrandom = { version = "=0.4.3", default-features = false, features = ["std"] }
 ignore = "=0.4.33"
 jsonschema = { version = "=0.56.0", default-features = false }
 mime = "=0.3.17"
+notify = { version = "=8.2.1", default-features = false, features = ["macos_fsevent"] }
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication"] }
 rfd = { version = "=0.16.1", default-features = false }

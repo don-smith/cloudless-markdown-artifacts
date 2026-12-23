@@ -42,6 +42,8 @@ pub const ENTRY_LIMIT: &str = "markdown-artifacts.entry_limit";
 /// Diagnostic: some entries could not be read or have names that are not UTF-8.
 pub const SKIPPED_ENTRIES: &str = "markdown-artifacts.skipped_entries";
 
+/// The ignore files the walk reads in every folder.
+pub const IGNORE_FILES: [&str; 2] = [".gitignore", ".ignore"];
 /// Version-control folders that are never listed or descended into.
 const VCS_FOLDERS: [&str; 3] = [".git", ".hg", ".svn"];
 const MARKDOWN: [&str; 2] = ["md", "markdown"];
@@ -125,6 +127,85 @@ pub struct Listing {
     /// Whether the walk stopped at the entry limit.
     pub truncated: bool,
     pub diagnostics: Vec<Diagnostic>,
+    /// The ignore files ([`IGNORE_FILES`]) the walk read, by `/`-separated path relative to the root. The
+    /// watcher uses them to drop events for ignored paths.
+    pub ignore_files: Vec<String>,
+}
+
+impl Listing {
+    /// Whether `other` pages the same: the same entries, truncation and diagnostics. Sizes and
+    /// modified times may differ.
+    #[must_use]
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.entries == other.entries
+            && self.truncated == other.truncated
+            && self.diagnostics == other.diagnostics
+    }
+}
+
+/// The most paths one `changed` event names (`changedPaths.maxItems`).
+pub const MAX_CHANGED_PATHS: usize = 256;
+
+/// The listed files that differ between two listings of one root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// Files added, removed, or with another kind, size or modified time, in path order.
+    pub paths: Vec<String>,
+    /// Whether more than `limit` files changed, so `paths` names only the first `limit`.
+    pub truncated: bool,
+}
+
+/// The files that `next` adds, removes or changes against `previous`, at most `limit` of them.
+///
+/// Pure. A renamed file is the old path and the new one; a moved folder is every file in it,
+/// before and after.
+#[must_use]
+pub fn changes(previous: &Listing, next: &Listing, limit: usize) -> Changes {
+    let mut paths = Vec::new();
+    let mut truncated = false;
+    let mut before = previous.files.iter().peekable();
+    let mut after = next.files.iter().peekable();
+    loop {
+        let changed = match (before.peek(), after.peek()) {
+            (None, None) => break,
+            (Some((path, _)), None) => {
+                let path = (*path).clone();
+                before.next();
+                Some(path)
+            }
+            (None, Some((path, _))) => {
+                let path = (*path).clone();
+                after.next();
+                Some(path)
+            }
+            (Some((left, left_meta)), Some((right, right_meta))) => match left.cmp(right) {
+                Ordering::Less => {
+                    let path = (*left).clone();
+                    before.next();
+                    Some(path)
+                }
+                Ordering::Greater => {
+                    let path = (*right).clone();
+                    after.next();
+                    Some(path)
+                }
+                Ordering::Equal => {
+                    let path = (left_meta != right_meta).then(|| (*left).clone());
+                    before.next();
+                    after.next();
+                    path
+                }
+            },
+        };
+        if let Some(path) = changed {
+            if paths.len() == limit {
+                truncated = true;
+                break;
+            }
+            paths.push(path);
+        }
+    }
+    Changes { paths, truncated }
 }
 
 /// A file's modified time in milliseconds since the Unix epoch, or 0 when unknown.
@@ -223,6 +304,7 @@ pub fn scan(
     let mut count = 0;
     let mut skipped = 0_usize;
     let mut truncated = false;
+    let mut ignore_files = Vec::new();
     for result in builder.build() {
         if cancel.is_cancelled() {
             return Err(cancelled());
@@ -247,6 +329,10 @@ pub fn scan(
         let Some((ancestors, name)) = split(&relative) else {
             continue;
         };
+        if IGNORE_FILES.contains(&name) {
+            ignore_files.push(relative.clone());
+            continue;
+        }
         let Some(kind) = classify(name) else {
             continue;
         };
@@ -286,6 +372,7 @@ pub fn scan(
             )),
         });
     }
+    ignore_files.sort();
     let mut entries = Vec::with_capacity(count);
     tree.flatten(0, &mut entries);
     Ok(Listing {
@@ -293,6 +380,7 @@ pub fn scan(
         files,
         truncated,
         diagnostics,
+        ignore_files,
     })
 }
 
@@ -358,8 +446,11 @@ fn digit_end(bytes: &[u8], mut index: usize) -> usize {
 
 /// The index of the current root: its latest listing and the revision that names it.
 ///
-/// The revision only ever increases: when a new listing differs from the last one, and when the
-/// root changes. So a cursor issued for one listing never pages another.
+/// The revision names what `tree.snapshot` pages: it increases when a new listing's entries,
+/// truncation or diagnostics differ from the last one's, and when the root changes, so a cursor
+/// issued for one listing never pages another. A listing whose files only changed size or
+/// modified time replaces the last one under the same revision; `changed` still names those files,
+/// so an open document is read again without the tree being listed again.
 #[derive(Debug, Default)]
 pub struct Catalog {
     revision: u64,
@@ -389,9 +480,15 @@ impl Catalog {
         if generation != self.generation {
             return None;
         }
-        if self.current.as_deref() != Some(&listing) {
-            self.revision += 1;
-            self.current = Some(Arc::new(listing));
+        match self.current.as_deref() {
+            Some(current) if *current == listing => {}
+            Some(current) if current.same_shape(&listing) => {
+                self.current = Some(Arc::new(listing));
+            }
+            _ => {
+                self.revision += 1;
+                self.current = Some(Arc::new(listing));
+            }
         }
         self.current()
     }

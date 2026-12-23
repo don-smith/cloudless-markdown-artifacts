@@ -7,9 +7,9 @@
 //! stored, and which error code an author-visible failure carries.
 //!
 //! One folder can be mapped ([`root`]), read-only. Its index ([`index`]) is built by the first
-//! `tree.snapshot` after the folder is mapped and paged to the UI. Text files are read in chunks
-//! and listed images whole ([`read`]). Change events arrive with the watcher: until then `changed`
-//! stays open without events.
+//! `tree.snapshot` or rescan after the folder is mapped, and paged to the UI. Text files are read
+//! in chunks and listed images whole ([`read`]). While a folder is mapped and the Package is
+//! active, a watcher and a periodic rescan keep the index current and send `changed` ([`watch`]).
 
 pub mod index;
 pub mod paths;
@@ -17,6 +17,7 @@ pub mod picker;
 pub mod picker_helper;
 pub mod read;
 pub mod root;
+pub mod watch;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use cloudless_package_sdk::{
     BackendError, Context, Empty, EventSubscription, Router, event_channel,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 pub use index::{INVALID_CURSOR, REVISION_CHANGED};
 pub use paths::{NOT_FOUND, OUTSIDE_ROOT};
@@ -115,16 +117,67 @@ enum Mapping {
 pub struct State {
     data_directory: PathBuf,
     ui_state: Mutex<Option<UiState>>,
-    mapping: Mutex<Mapping>,
-    catalog: Mutex<index::Catalog>,
+    shared: Arc<Shared>,
+    worker: watch::Worker,
     /// Serializes writes to `root.json`, whose temporary file name is fixed.
     writes: tokio::sync::Mutex<()>,
-    /// Serializes walks, so concurrent first snapshots walk the folder once.
-    walks: tokio::sync::Mutex<()>,
     picker: picker::Picker,
 }
 
-impl State {
+/// What the handlers and the watch worker share: the mapped folder, its index and its changes.
+pub struct Shared {
+    mapping: Mutex<Mapping>,
+    catalog: Mutex<index::Catalog>,
+    /// Serializes walks, so concurrent first snapshots and rescans walk the folder once at a time.
+    walks: tokio::sync::Mutex<()>,
+    /// Every `changed` subscriber's source.
+    changes: broadcast::Sender<watch::Change>,
+    /// Watcher hints for the worker.
+    marks: watch::Marks,
+    /// Which watched paths can change the listing, from the last walk's ignore files.
+    filter: Mutex<Arc<watch::Filter>>,
+    /// Why the mapped folder cannot be watched, shown with the listing.
+    watch_failure: Mutex<Option<index::Diagnostic>>,
+}
+
+impl Shared {
+    fn new(mapping: Mapping) -> Self {
+        Self {
+            mapping: Mutex::new(mapping),
+            catalog: Mutex::new(index::Catalog::default()),
+            walks: tokio::sync::Mutex::new(()),
+            changes: broadcast::channel(watch::CHANGE_BACKLOG).0,
+            marks: watch::Marks::default(),
+            filter: Mutex::new(Arc::default()),
+            watch_failure: Mutex::new(None),
+        }
+    }
+
+    fn filter(&self) -> Arc<watch::Filter> {
+        self.filter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_filter(&self, filter: watch::Filter) {
+        *self.filter.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(filter);
+    }
+
+    fn watch_failure(&self) -> Option<index::Diagnostic> {
+        self.watch_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_watch_failure(&self, failure: Option<index::Diagnostic>) {
+        *self
+            .watch_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = failure;
+    }
+
     fn mapping(&self) -> Mapping {
         self.mapping
             .lock()
@@ -138,6 +191,8 @@ impl State {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .reset();
+        self.set_filter(watch::Filter::default());
+        self.set_watch_failure(None);
     }
 
     /// The mapped folder's record, or the error a reader operation answers without one.
@@ -220,7 +275,7 @@ struct AssetReadRequest {
 }
 
 async fn root_get(context: Context<State>, _: Empty) -> Result<RootGetResponse, BackendError> {
-    let root = match context.state().mapping() {
+    let root = match context.state().shared.mapping() {
         Mapping::Unset => None,
         Mapping::Set(record) => Some(record.into()),
         Mapping::Invalid(refusal) => return Err(refusal.error()),
@@ -237,7 +292,7 @@ async fn root_set(
 ) -> Result<RootSetResponse, BackendError> {
     let state = context.state().clone();
     let _write = state.writes.lock().await;
-    let previous = match state.mapping() {
+    let previous = match state.shared.mapping() {
         Mapping::Set(record) => Some(record),
         _ => None,
     };
@@ -258,7 +313,8 @@ async fn root_set(
             Ok(record)
         })
         .await?;
-    state.set_mapping(Mapping::Set(record.clone()));
+    state.shared.set_mapping(Mapping::Set(record.clone()));
+    state.worker.restart(&state.shared).await;
     Ok(RootSetResponse {
         root: record.into(),
     })
@@ -271,30 +327,34 @@ async fn root_clear(context: Context<State>, _: Empty) -> Result<Empty, BackendE
     context
         .blocking(move |_| root::remove(&data_directory))
         .await?;
-    state.set_mapping(Mapping::Unset);
+    state.shared.set_mapping(Mapping::Unset);
+    state.worker.restart(&state.shared).await;
     Ok(Empty {})
 }
 
 /// The current listing, walking the folder first when none has been built for this root.
 async fn listing(context: &Context<State>) -> Result<(u64, Arc<index::Listing>), BackendError> {
     let state = context.state().clone();
-    let record = state.record()?;
-    if let Some(current) = state.catalog().current() {
+    let record = state.shared.record()?;
+    if let Some(current) = state.shared.catalog().current() {
         return Ok(current);
     }
-    let _walk = state.walks.lock().await;
-    if let Some(current) = state.catalog().current() {
+    let _walk = state.shared.walks.lock().await;
+    if let Some(current) = state.shared.catalog().current() {
         return Ok(current);
     }
-    let generation = state.catalog().generation();
+    let generation = state.shared.catalog().generation();
+    let failure = state.shared.watch_failure();
     let listing = context
         .blocking(move |cancel| {
             let root = root::open(&record)?;
-            index::scan(&root, index::MAX_ENTRIES, cancel)
+            let mut listing = index::scan(&root, index::MAX_ENTRIES, cancel)?;
+            listing.diagnostics.extend(failure);
+            Ok(listing)
         })
         .await?;
     // The root changed during the walk: the caller starts again against the new one.
-    let committed = state.catalog().commit(generation, listing);
+    let committed = state.shared.catalog().commit(generation, listing);
     committed.ok_or_else(|| BackendError::new(REVISION_CHANGED, true, serde_json::json!({})))
 }
 
@@ -304,9 +364,10 @@ async fn tree_snapshot(
 ) -> Result<index::SnapshotPage, BackendError> {
     let (revision, listing) = if request.cursor.is_some() {
         // A later page pages the listing the cursor was issued for, or none at all.
-        context.state().record()?;
+        context.state().shared.record()?;
         context
             .state()
+            .shared
             .catalog()
             .current()
             .ok_or_else(|| BackendError::new(REVISION_CHANGED, true, serde_json::json!({})))?
@@ -324,7 +385,7 @@ async fn tree_snapshot(
 
 /// Resolves `path` under the mapped folder. Blocking work runs off the runtime.
 async fn resolve(context: &Context<State>, path: String) -> Result<PathBuf, BackendError> {
-    let record = context.state().record()?;
+    let record = context.state().shared.record()?;
     paths::check_relative(&path).map_err(paths::PathRefusal::error)?;
     context
         .blocking(move |_| {
@@ -338,7 +399,7 @@ async fn document_read(
     context: Context<State>,
     request: DocumentReadRequest,
 ) -> Result<read::Chunk, BackendError> {
-    let record = context.state().record()?;
+    let record = context.state().shared.record()?;
     paths::check_relative(&request.path).map_err(paths::PathRefusal::error)?;
     context
         .blocking(move |cancel| {
@@ -378,11 +439,38 @@ async fn picker_choose(
     context.state().picker.choose(executable)
 }
 
-/// Change events arrive with the watcher. Until then the stream stays open and quiet.
+/// One `changed` stream: a [`watch::Change`] after each rescan that found one. A subscriber that
+/// falls more than [`watch::CHANGE_BACKLOG`] behind gets one `truncated` change instead of those
+/// it missed. The broadcast receiver is registered before the stream is returned, so no change
+/// after the subscription is confirmed is lost.
 async fn changed(context: Context<State>, _: Empty) -> Result<EventSubscription, BackendError> {
-    context.state().record()?;
-    let (sender, subscription) = event_channel(1);
-    tokio::spawn(async move { sender.closed().await });
+    context.state().shared.record()?;
+    let shared = Arc::downgrade(&context.state().shared);
+    let mut receiver = context.state().shared.changes.subscribe();
+    let (sender, subscription) = event_channel(watch::CHANGE_BACKLOG);
+    tokio::spawn(async move {
+        loop {
+            let received = tokio::select! {
+                () = sender.closed() => return,
+                received = receiver.recv() => received,
+            };
+            let revision = || {
+                shared
+                    .upgrade()
+                    .and_then(|shared| shared.catalog().current())
+                    .map_or(0, |(revision, _)| revision)
+            };
+            let Some(change) = watch::forwarded(received, revision) else {
+                return;
+            };
+            let Ok(event) = serde_json::to_value(change) else {
+                return;
+            };
+            if sender.send(event).await.is_err() {
+                return;
+            }
+        }
+    });
     Ok(subscription)
 }
 
@@ -399,13 +487,15 @@ async fn activate(
         })
     })
     .await?;
+    let shared = Arc::new(Shared::new(mapping));
+    let worker = watch::Worker::default();
+    worker.restart(&shared).await;
     Ok(State {
         data_directory: data_directory.to_owned(),
         ui_state: Mutex::new(None),
-        mapping: Mutex::new(mapping),
-        catalog: Mutex::new(index::Catalog::default()),
+        shared,
+        worker,
         writes: tokio::sync::Mutex::new(()),
-        walks: tokio::sync::Mutex::new(()),
         picker: picker::Picker::default(),
     })
 }
@@ -415,6 +505,18 @@ async fn activate(
 pub fn router() -> Router<State> {
     Router::new(|activation| async move {
         activate(activation.data_directory(), activation.cancellation()).await
+    })
+    .on_suspend(|state: Arc<State>| async move {
+        state.worker.stop().await;
+        Ok(())
+    })
+    .on_resume(|state: Arc<State>| async move {
+        state.worker.resume(&state.shared).await;
+        Ok(())
+    })
+    .on_dispose(|state: Arc<State>| async move {
+        state.worker.stop().await;
+        Ok(())
     })
     .request(ROOT_GET, root_get)
     .request(ROOT_SET, root_set)

@@ -23,6 +23,7 @@ const SNAPSHOT = "markdown-artifacts.tree.snapshot";
 const DOCUMENT_READ = "markdown-artifacts.document.read";
 const UI_STATE_GET = "markdown-artifacts.ui_state.get";
 const UI_STATE_PUT = "markdown-artifacts.ui_state.put";
+const CHANGED = "markdown-artifacts.changed";
 const ROOT = { rootId: "0123456789abcdef0123456789abcdef", path: "/home/someone/notes" };
 const ENTRIES = [
   { depth: 0, name: "guides", kind: "folder" },
@@ -46,7 +47,11 @@ function fakeClient(overrides: {
   remembered?: UiState | null;
   saved?: UiState[];
   read?: (path: string, signal?: AbortSignal) => Promise<void> | void;
+  files?: Record<string, string>;
+  /** Offer the `changed` subscription. */
+  changes?: boolean;
 } = {}) {
+  const files = overrides.files ?? FILES;
   return createFakePackageClient({
     contract: uiContract,
     requests: {
@@ -59,7 +64,7 @@ function fakeClient(overrides: {
       [DOCUMENT_READ]: async (payload: PackageValue, signal?: AbortSignal) => {
         const path = (payload as { path: string }).path;
         await overrides.read?.(path, signal);
-        const text = FILES[path] ?? "";
+        const text = files[path] ?? "";
         return { text, size: new TextEncoder().encode(text).length, mtime: 1, nextOffset: null };
       },
       [UI_STATE_GET]: () => ({ state: overrides.remembered ?? null }),
@@ -68,6 +73,7 @@ function fakeClient(overrides: {
         return {};
       },
     },
+    ...(overrides.changes === true ? { subscriptions: { [CHANGED]: () => undefined } } : {}),
   });
 }
 
@@ -536,6 +542,162 @@ describe("addresses and links", () => {
 
     [...main().querySelectorAll("a")].find((anchor) => anchor.textContent === "below")!.click();
     expect(main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("false");
+    await unmount();
+  });
+});
+
+describe("live refresh", () => {
+  const listingOf = (revision: number, entries: readonly PackageValue[]) => () => ({
+    revision,
+    entries: [...entries],
+    nextCursor: null,
+    truncated: false,
+    diagnostics: [],
+  });
+
+  function live(files: Record<string, string> = { ...FILES }) {
+    let snapshot = listingOf(1, ENTRIES);
+    const client = fakeClient({
+      rootGet: () => ({ root: ROOT, pickerAvailable: false }),
+      snapshot: () => snapshot(),
+      files,
+      changes: true,
+    });
+    return {
+      client,
+      files,
+      list(revision: number, entries: readonly PackageValue[]) {
+        snapshot = listingOf(revision, entries);
+      },
+      count: (operation: string) => client.calls.filter((call) => call.operation === operation).length,
+    };
+  }
+
+  it("listens for changes before it lists, and stops on unmount", async () => {
+    const { client } = live();
+    const { unmount } = setup(client);
+    await settle();
+    const operations = client.calls.map(({ operation }) => operation);
+    expect(operations.indexOf(CHANGED)).toBeGreaterThan(-1);
+    expect(operations.indexOf(CHANGED)).toBeLessThan(operations.indexOf(SNAPSHOT));
+    await unmount();
+    // A change after unmount goes nowhere.
+    await client.emit(CHANGED, { revision: 2, changedPaths: [], truncated: false });
+  });
+
+  it("lists the tree again in place, keeping expansion, cursor and filter", async () => {
+    const fake = live();
+    const { root, unmount, panel, rows, row } = setup(fake.client);
+    document.body.append(root.host);
+    await settle();
+
+    // Collapse "guides", and put the cursor on README.md.
+    row("guides")!.click();
+    expect(row("a2.md")).toBeUndefined();
+    row("README.md")!.focus();
+    row("README.md")!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    const cursor = () => rows().find((candidate) => candidate.tabIndex === 0)?.getAttribute("aria-label");
+    expect(cursor()).toBe("README.md");
+
+    fake.list(2, [...ENTRIES, { depth: 0, name: "TODO.md", kind: "markdown" }]);
+    await fake.client.emit(CHANGED, { revision: 2, changedPaths: ["TODO.md"], truncated: false });
+    await settle();
+
+    expect(rows().map((candidate) => candidate.getAttribute("aria-label"))).toEqual(["guides", "README.md", "TODO.md"]);
+    expect(row("guides")!.getAttribute("aria-expanded")).toBe("false");
+    expect(cursor()).toBe("README.md");
+    expect(root.activeElement?.getAttribute("aria-label")).toBe("README.md");
+    expect(fake.count(DOCUMENT_READ)).toBe(0);
+
+    // A filter stays applied over the new listing.
+    const filter = panel().querySelector<HTMLInputElement>('input[type="search"]')!;
+    filter.value = "a1";
+    filter.dispatchEvent(new Event("input"));
+    expect(rows().map((candidate) => candidate.getAttribute("aria-label"))).toEqual(["guides", "a10.md"]);
+    fake.list(3, [
+      { depth: 0, name: "guides", kind: "folder" },
+      { depth: 1, name: "a2.md", kind: "markdown" },
+      { depth: 1, name: "a10.md", kind: "markdown" },
+      { depth: 1, name: "a11.md", kind: "markdown" },
+      { depth: 0, name: "README.md", kind: "markdown" },
+    ]);
+    await fake.client.emit(CHANGED, { revision: 3, changedPaths: ["guides/a11.md", "TODO.md"], truncated: false });
+    await settle();
+    expect(filter.value).toBe("a1");
+    expect(rows().map((candidate) => candidate.getAttribute("aria-label"))).toEqual(["guides", "a10.md", "a11.md"]);
+
+    // A change that leaves the revision alone does not list again.
+    const listed = fake.count(SNAPSHOT);
+    await fake.client.emit(CHANGED, { revision: 3, changedPaths: ["README.md"], truncated: false });
+    await settle();
+    expect(fake.count(SNAPSHOT)).toBe(listed);
+
+    await unmount();
+    root.host.remove();
+  });
+
+  it("reads the open document again in place, keeping scroll and collapsed sections, without navigating", async () => {
+    const fake = live();
+    const shell = fakeLinks();
+    const { unmount, main, row } = setup(fake.client, { links: shell.links });
+    await settle();
+    row("a2.md")!.click();
+    await settle();
+    expect(main().querySelector("article h1")?.textContent).toBe("Two");
+    const reported = shell.reports.length;
+    // Collapse "Notes".
+    const notes = main().querySelector("#notes")!.closest<HTMLElement>("[data-section]")!;
+    notes.querySelector<HTMLButtonElement>("[data-section-toggle]")!.click();
+    expect(notes.dataset.collapsed).toBe("true");
+    const scroller = () => main().querySelector<HTMLElement>(".reader-scroll")!;
+    scroller().scrollTop = 40;
+
+    // A change elsewhere leaves it alone.
+    await fake.client.emit(CHANGED, { revision: 1, changedPaths: ["README.md"], truncated: false });
+    await settle();
+    expect(fake.count(DOCUMENT_READ)).toBe(1);
+
+    fake.files["guides/a2.md"] = "# Two, edited\n\n## Notes\n\nNoted again.\n";
+    await fake.client.emit(CHANGED, { revision: 1, changedPaths: ["guides/a2.md"], truncated: false });
+    await settle();
+    expect(fake.count(DOCUMENT_READ)).toBe(2);
+    expect(fake.count(SNAPSHOT)).toBe(1);
+    expect(main().querySelector("article h1")?.textContent).toBe("Two, edited");
+    expect(main().querySelector("#notes")!.closest<HTMLElement>("[data-section]")!.dataset.collapsed).toBe("true");
+    expect(scroller().scrollTop).toBe(40);
+    expect(row("a2.md")!.getAttribute("aria-selected")).toBe("true");
+    // Not a navigation: the Shell hears nothing new.
+    expect(shell.reports).toHaveLength(reported);
+
+    // A truncated change reads everything again.
+    fake.files["guides/a2.md"] = "# Two, again\n";
+    await fake.client.emit(CHANGED, { revision: 1, changedPaths: [], truncated: true });
+    await settle();
+    expect(fake.count(SNAPSHOT)).toBe(2);
+    expect(main().querySelector("article h1")?.textContent).toBe("Two, again");
+
+    await unmount();
+  });
+
+  it("says so when the open document was removed", async () => {
+    const fake = live();
+    const shell = fakeLinks();
+    const { unmount, main, row } = setup(fake.client, { links: shell.links });
+    await settle();
+    row("a2.md")!.click();
+    await settle();
+
+    fake.list(2, ENTRIES.filter((entry) => entry.name !== "a2.md"));
+    await fake.client.emit(CHANGED, { revision: 2, changedPaths: ["guides/a2.md"], truncated: false });
+    await settle();
+
+    expect(main().querySelector('[role="status"]')?.textContent).toBe("This file was removed.");
+    expect(main().querySelector(".document-path")?.textContent).toBe("guides/a2.md");
+    expect(main().querySelector("article")).toBeNull();
+    expect(row("a2.md")).toBeUndefined();
+    expect(fake.count(DOCUMENT_READ)).toBe(1);
+    expect(shell.reports.at(-1)).toBeNull();
+
     await unmount();
   });
 });
