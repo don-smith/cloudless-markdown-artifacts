@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { INLINE_COPY_HOST_CLASS, INLINE_COPY_LINK_CLASS } from "@cloudless/package-ui-sdk";
 import { createPackageRequestError } from "@cloudless/package-ui-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -213,7 +214,7 @@ describe("links", () => {
   });
 
   it("follows a fragment link within the document, expanding the sections around it", async () => {
-    const { view, page, onOpenLink, section } = setup(files);
+    const { view, section } = setup(files);
     await view.open("docs/guide.md", "markdown");
     view.collapseAll();
 
@@ -224,26 +225,94 @@ describe("links", () => {
     expect(section("guide").dataset.collapsed).toBe("false");
     expect(view.element.ownerDocument.activeElement?.id).toBe("deeper");
 
-    [...page().querySelectorAll("a")].find((anchor) => anchor.textContent === "up")!.click();
-    expect(onOpenLink).not.toHaveBeenCalled();
     expect(view.reveal("nowhere")).toBe(false);
   });
 
-  it("hands an internal cloudless link to the Shell", async () => {
+  it("hands a fragment link within the document to the caller, which decides how to follow it", async () => {
+    const { view, page, onOpenLink } = setup(files);
+    await view.open("docs/guide.md", "markdown");
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    [...page().querySelectorAll("a")].find((anchor) => anchor.textContent === "up")!.dispatchEvent(click);
+
+    expect(click.defaultPrevented).toBe(true);
+    expect(onOpenLink).toHaveBeenCalledWith("docs/guide.md", "guide");
+  });
+
+  it("hands an internal cloudless link to the Shell once, by click or middle click", async () => {
     const { view, page, onInternalLink } = setup(files);
     await view.open("docs/guide.md", "markdown");
     const anchor = [...page().querySelectorAll("a")].find((candidate) => candidate.textContent === "doc")!;
+    expect(anchor.hasAttribute("target")).toBe(false);
     const click = new MouseEvent("click", { bubbles: true, cancelable: true });
     anchor.dispatchEvent(click);
 
     expect(click.defaultPrevented).toBe(true);
+    expect(onInternalLink).toHaveBeenCalledTimes(1);
     expect(onInternalLink).toHaveBeenCalledWith("cloudless://team.cloudless.documents.team/documents/abc");
+
+    anchor.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
+    expect(onInternalLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops following internal links from a document that was replaced", async () => {
+    const { view, page, onInternalLink } = setup(files);
+    await view.open("docs/guide.md", "markdown");
+    const anchor = [...page().querySelectorAll("a")].find((candidate) => candidate.textContent === "doc")!;
+    await view.open("docs/next.md", "markdown");
+    anchor.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(onInternalLink).not.toHaveBeenCalled();
   });
 
   it("opens a fragment given to open", async () => {
     const { view } = setup(files);
     await view.open("docs/guide.md", "markdown", { fragment: "deep" });
     expect(view.element.ownerDocument.activeElement?.id).toBe("deep");
+    expect(view.hasFragment("deep")).toBe(true);
+    expect(view.hasFragment("nowhere")).toBe(false);
+  });
+
+  it("keeps a heading reached by its address revealed when remembered state arrives later", async () => {
+    const memory = new ReaderMemory();
+    const { view, section } = setup(files, { memory });
+    await view.open("docs/guide.md", "markdown", { fragment: "deeper" });
+
+    memory.restore({ collapsedHeadings: { "docs/guide.md": ["guide", "deep"] } });
+    view.applyMemory();
+    expect(section("deeper").dataset.collapsed).toBe("false");
+    expect(section("deep").dataset.collapsed).toBe("false");
+    expect(section("guide").dataset.collapsed).toBe("false");
+  });
+});
+
+describe("heading copy links", () => {
+  const files: Files = {
+    "docs/guide.md": { kind: "markdown", text: "# Guide\n\n## Body\n\nText.\n\n> ### Quoted\n" },
+  };
+
+  it("puts a copy-link button in every heading, which copies without toggling the section", async () => {
+    const onCopyHeading = vi.fn(async () => ({ ok: true as const }));
+    const { view, section } = setup(files, { onCopyHeading });
+    await view.open("docs/guide.md", "markdown");
+
+    const headings = [...view.element.querySelectorAll<HTMLElement>("article :is(h1, h2, h3)")];
+    expect(headings.map((heading) => heading.id)).toEqual(["guide", "body", "quoted"]);
+    for (const heading of headings) {
+      expect(heading.classList.contains(INLINE_COPY_HOST_CLASS)).toBe(true);
+      expect(heading.querySelector(`button.${INLINE_COPY_LINK_CLASS}`)).not.toBeNull();
+    }
+    const button = view.element.querySelector<HTMLButtonElement>(`#body button.${INLINE_COPY_LINK_CLASS}`)!;
+    expect(button.getAttribute("aria-label")).toBe("Copy link to heading Body");
+
+    button.click();
+    await Promise.resolve();
+    expect(onCopyHeading).toHaveBeenCalledWith("docs/guide.md", { id: "body", text: "Body" });
+    expect(section("body").dataset.collapsed).toBe("false");
+  });
+
+  it("offers no copy-link buttons without a way to copy", async () => {
+    const { view } = setup(files);
+    await view.open("docs/guide.md", "markdown");
+    expect(view.element.querySelector(`.${INLINE_COPY_LINK_CLASS}`)).toBeNull();
   });
 });
 

@@ -1,17 +1,21 @@
 import {
   adoptPackageStyles,
+  boundedLinkLabel,
   createPanelLayout,
   createRememberedState,
   describePackageError,
+  formatInternalLink,
   installPackageUiKit,
   isAbortError,
   packageErrorCode,
   typedPackageClient,
+  type LinkTarget,
   type PackageMountContext,
   type PackageUnmount,
 } from "@cloudless/package-ui-sdk";
 
 import type { PackageContract, Root, UiState } from "./contract.generated";
+import { fromTarget, resourceLabel, toTarget } from "./links";
 import { ReaderMemory } from "./reader-memory";
 import { createReaderView } from "./reader-view";
 import { createFolderForm, describeRefusal, mountSettings, type FolderForm } from "./settings";
@@ -50,6 +54,12 @@ function fileKinds(nodes: readonly TreeNode[], into = new Map<string, DocumentKi
  * the mount down while a request is still in flight. The panel layout, collapsed headings and the
  * front-matter disclosure are remembered in the Backend's memory through
  * `markdown-artifacts.ui_state.*`, so they survive a Package switch.
+ *
+ * Every listed file and heading has an address, `files/<path>#<heading>` (see `links.ts`). With
+ * the Shell's optional `context.links`, a target the Shell delivers opens through `navigate`, each
+ * committed document or heading is reported as the current resource, so Shell Back and Forward
+ * move between them, relative links are followed through the Shell, and headings offer copy
+ * links. Without it, relative links open here and nothing is reported.
  */
 export function mount(context: PackageMountContext): PackageUnmount {
   if (context.view === "settings") return mountSettings(context);
@@ -76,15 +86,11 @@ export function mount(context: PackageMountContext): PackageUnmount {
   loading.textContent = "Loading…";
   view.append(loading);
 
+  const links = context.links;
   let selected: string | undefined;
   /** The listed files of the current tree. */
   let kinds = new Map<string, DocumentKind>();
-  const select = (path: string, fragment?: string): void => {
-    selected = path;
-    treeView.setSelected(path);
-    showDocument(path, fragment);
-  };
-  const treeView = createTreeView({ onSelect: (path) => select(path) });
+  const treeView = createTreeView({ onSelect: (path) => void navigate(path) });
   treeView.element.hidden = true;
   files.append(filesStatus, diagnostics, treeView.element);
 
@@ -116,8 +122,14 @@ export function mount(context: PackageMountContext): PackageUnmount {
     source,
     memory,
     lookup: (path) => kinds.get(path),
-    onOpenLink: (path, fragment) => select(path, fragment),
-    onInternalLink: (href) => context.links?.follow(href),
+    onOpenLink: (path, fragment) => follow(path, fragment),
+    onInternalLink: (href) => links?.follow(href),
+    ...(links === undefined
+      ? {}
+      : {
+          onCopyHeading: (path: string, heading: Readonly<{ id: string; text: string }>) =>
+            links.copyLink({ target: toTarget(path, heading.id), label: copyLabel(path, heading.text) }),
+        }),
   });
   const layout = createPanelLayout({
     root: context.root,
@@ -141,6 +153,43 @@ export function mount(context: PackageMountContext): PackageUnmount {
   const pending = new AbortController();
   let unmounted = false;
   let prompt: FolderForm | undefined;
+  let currentRoot: Root | undefined;
+
+  /**
+   * Whether the mapped folder's files are known: a navigation waits while they are `pending`, and
+   * leaves the first-run prompt or an alert in place when they are `unlisted`.
+   */
+  let listing: "pending" | "listed" | "unlisted" = "pending";
+  const listingWaiters = new Set<() => void>();
+  const setListing = (state: typeof listing): void => {
+    listing = state;
+    for (const wake of [...listingWaiters]) wake();
+  };
+  const listed = (signal: AbortSignal): Promise<boolean> =>
+    new Promise((resolve) => {
+      const check = (): void => {
+        if (unmounted || signal.aborted) resolve(false);
+        else if (listing !== "pending") resolve(listing === "listed");
+        else return;
+        listingWaiters.delete(check);
+      };
+      listingWaiters.add(check);
+      signal.addEventListener("abort", check, { once: true });
+      check();
+    });
+
+  /** The latest navigation; an earlier one that finishes late commits nothing. */
+  let navigation = 0;
+  /** The file whose presentation is committed in the reader, if any. */
+  let committed: string | undefined;
+  /** An explicit target is on its way, so the "select a file" hint is not shown. */
+  let awaitingTarget = links?.initialTarget != null;
+
+  /** Reports the committed resource to the Shell, or clears it. */
+  const report = (path: string | null, fragment?: string): void => {
+    if (links === undefined || unmounted) return;
+    links.setCurrentResource(path === null ? null : { target: toTarget(path, fragment), label: resourceLabel(path) });
+  };
 
   const heading = (text: string): HTMLHeadingElement => {
     const element = document.createElement("h1");
@@ -161,6 +210,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
 
   /** The first-run prompt: no folder is mapped yet. */
   const showFirstRun = (pickerAvailable: boolean): void => {
+    setListing("unlisted");
     setTreeShown(false);
     diagnostics.hidden = true;
     filesStatus.textContent = "No folder mapped.";
@@ -191,6 +241,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
   };
 
   const showAlert = (message: string): void => {
+    setListing("unlisted");
     setTreeShown(false);
     filesStatus.textContent = "";
     const alert = paragraph(message, "error");
@@ -228,16 +279,109 @@ export function mount(context: PackageMountContext): PackageUnmount {
     diagnostics.hidden = tree.diagnostics.length === 0;
   };
 
-  function showDocument(path: string, fragment?: string): void {
+  /** The label a heading link is copied with: the file name and the heading. */
+  function copyLabel(path: string, text: string): string {
+    try {
+      return boundedLinkLabel(`${resourceLabel(path)} — ${text}`);
+    } catch {
+      return resourceLabel(path);
+    }
+  }
+
+  /** A relative or fragment link: through the Shell when it links, otherwise here. */
+  function follow(path: string, fragment: string | undefined): void {
+    if (links !== undefined) {
+      try {
+        links.follow(formatInternalLink({
+          packageIdentity: context.package.identity,
+          tier: context.package.tier,
+          ...toTarget(path, fragment),
+        }));
+        return;
+      } catch {
+        // An address too long to format still opens here.
+      }
+    }
+    void navigate(path, fragment);
+  }
+
+  /** The mapped folder with nothing selected. */
+  function showRootIntro(root: Root): void {
+    view.replaceChildren(heading(root.path.slice(root.path.lastIndexOf("/") + 1) || root.path), paragraph(root.path, "cloudless-help"));
+  }
+
+  /** A target that names no listed file: say so, and leave nothing selected. */
+  function showNotFound(path: string | undefined): void {
+    selected = undefined;
+    committed = undefined;
+    treeView.setSelected(undefined);
+    const alert = paragraph("This link names a file that is not in the mapped folder. It may have been moved, renamed or removed.", "error");
+    alert.setAttribute("role", "alert");
+    view.replaceChildren(alert);
+    if (path !== undefined) view.append(paragraph(path, "cloudless-help document-path"));
+    report(null);
+  }
+
+  /**
+   * Opens the listed file `path`, at heading `fragment` if it has one, selecting it in the tree.
+   * Resolves once the reader's presentation is committed, then reports it. A heading of the
+   * document already shown is revealed without reading it again. Tree selection, links followed
+   * without the Shell, and targets from the Shell all come through here.
+   */
+  async function navigate(path: string, fragment?: string, signal?: AbortSignal): Promise<void> {
+    const ticket = ++navigation;
+    const own = signal ?? pending.signal;
+    if (listing !== "listed" && !(await listed(own))) return;
+    if (ticket !== navigation || own.aborted || unmounted) return;
     const kind = kinds.get(path);
-    if (kind === undefined) return;
+    if (kind === undefined) {
+      showNotFound(path);
+      return;
+    }
+    selected = path;
+    treeView.setSelected(path);
+    if (committed === path && reader.element.parentElement === view) {
+      if (fragment !== undefined) reader.reveal(fragment);
+      report(path, fragment !== undefined && reader.hasFragment(fragment) ? fragment : undefined);
+      return;
+    }
+    committed = undefined;
     if (reader.element.parentElement !== view) view.replaceChildren(reader.element);
-    void reader.open(path, kind, fragment === undefined ? {} : { fragment });
+    report(null);
+    const outcome = await reader.open(path, kind, { ...(fragment === undefined ? {} : { fragment }), signal: own });
+    if (outcome === "superseded" || ticket !== navigation || unmounted) return;
+    committed = path;
+    report(path, fragment !== undefined && reader.hasFragment(fragment) ? fragment : undefined);
+  }
+
+  /** The Shell's navigation handler: completes once the target's presentation is committed. */
+  async function onNavigate(target: LinkTarget, signal: AbortSignal): Promise<void> {
+    awaitingTarget = false;
+    const address = fromTarget(target);
+    if (address.kind === "file") {
+      await navigate(address.path, address.fragment, signal);
+      return;
+    }
+    const ticket = ++navigation;
+    if (listing !== "listed" && !(await listed(signal))) return;
+    if (ticket !== navigation || signal.aborted || unmounted) return;
+    if (address.kind === "invalid") {
+      showNotFound(undefined);
+      return;
+    }
+    selected = undefined;
+    committed = undefined;
+    treeView.setSelected(undefined);
+    if (currentRoot !== undefined) showRootIntro(currentRoot);
+    view.append(paragraph("Select a file to read it."));
+    report(null);
   }
 
   function showRoot(root: Root): void {
+    currentRoot = root;
+    setListing("pending");
     filesStatus.textContent = "Loading files…";
-    view.replaceChildren(heading(root.path.slice(root.path.lastIndexOf("/") + 1) || root.path), paragraph(root.path, "cloudless-help"));
+    showRootIntro(root);
     void source
       .tree(pending.signal)
       .then((tree) => {
@@ -248,7 +392,8 @@ export function mount(context: PackageMountContext): PackageUnmount {
         if (selected !== undefined) treeView.setSelected(selected);
         setTreeShown(tree.nodes.length > 0);
         showDiagnostics(tree);
-        if (selected === undefined) view.append(paragraph("Select a file to read it."));
+        if (selected === undefined && !awaitingTarget) view.append(paragraph("Select a file to read it."));
+        setListing("listed");
       })
       .catch(fail);
   }
@@ -273,12 +418,16 @@ export function mount(context: PackageMountContext): PackageUnmount {
     memory.restore(state);
     reader.applyMemory();
   });
+  // Registration never navigates by itself: the runtime delivers `initialTarget` to the handler.
+  const cleanupNavigate = links?.onNavigate(onNavigate);
   void loadRoot();
 
   return async () => {
     if (unmounted) return;
     unmounted = true;
+    cleanupNavigate?.();
     pending.abort();
+    setListing("unlisted");
     // Send a pending layout change before the mount goes away, so a Package switch keeps it.
     const saved = remembered.close();
     prompt?.dispose();

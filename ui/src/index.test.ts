@@ -5,7 +5,13 @@ import {
   createTestMountContext,
 } from "@cloudless/package-ui-sdk/testing";
 import uiContract from "../../ui-contract.json";
-import type { PackageValue } from "@cloudless/package-ui-sdk";
+import {
+  INLINE_COPY_LINK_CLASS,
+  type CurrentResource,
+  type LinkTarget,
+  type PackageLinks,
+  type PackageValue,
+} from "@cloudless/package-ui-sdk";
 import { describe, expect, it, vi } from "vitest";
 
 import type { PackageContract, UiState } from "./contract.generated";
@@ -25,7 +31,7 @@ const ENTRIES = [
   { depth: 0, name: "README.md", kind: "markdown" },
 ];
 const FILES: Record<string, string> = {
-  "guides/a2.md": "# Two\n\nSee [ten](a10.md#usage).\n\n## Notes\n\nNoted.\n",
+  "guides/a2.md": "# Two\n\nSee [ten](a10.md#usage) and [below](#notes).\n\n## Notes\n\nNoted.\n",
   "guides/a10.md": "# Ten\n\n## Usage\n\nUse it.\n",
   "README.md": "# Readme\n",
 };
@@ -39,6 +45,7 @@ function fakeClient(overrides: {
   snapshot?: () => PackageValue;
   remembered?: UiState | null;
   saved?: UiState[];
+  read?: (path: string, signal?: AbortSignal) => Promise<void> | void;
 } = {}) {
   return createFakePackageClient({
     contract: uiContract,
@@ -49,8 +56,10 @@ function fakeClient(overrides: {
       }),
       [SNAPSHOT]: overrides.snapshot
         ?? (() => ({ revision: 1, entries: ENTRIES, nextCursor: null, truncated: false, diagnostics: [] })),
-      [DOCUMENT_READ]: (payload: PackageValue) => {
-        const text = FILES[(payload as { path: string }).path] ?? "";
+      [DOCUMENT_READ]: async (payload: PackageValue, signal?: AbortSignal) => {
+        const path = (payload as { path: string }).path;
+        await overrides.read?.(path, signal);
+        const text = FILES[path] ?? "";
         return { text, size: new TextEncoder().encode(text).length, mtime: 1, nextOffset: null };
       },
       [UI_STATE_GET]: () => ({ state: overrides.remembered ?? null }),
@@ -64,7 +73,7 @@ function fakeClient(overrides: {
 
 function setup(
   client: ReturnType<typeof fakeClient>,
-  options: Pick<Parameters<typeof createTestMountContext>[0], "view" | "navigation"> = {},
+  options: Pick<Parameters<typeof createTestMountContext>[0], "view" | "navigation" | "links"> = {},
 ) {
   const root = document.createElement("div").attachShadow({ mode: "open" });
   const sheetsBefore = root.adoptedStyleSheets.length;
@@ -326,5 +335,207 @@ describe("main view", () => {
     expect(observed?.aborted).toBe(true);
     expect(root.childElementCount).toBe(0);
     expect(root.adoptedStyleSheets).toHaveLength(sheetsBefore);
+  });
+});
+
+/** A stand-in for the Shell's linking interface, recording what the UI asks of it. */
+function fakeLinks(initialTarget: LinkTarget | null = null) {
+  let handler: ((target: LinkTarget, signal: AbortSignal) => void | Promise<void>) | undefined;
+  const reports: (CurrentResource | null)[] = [];
+  const follows: string[] = [];
+  const copies: CurrentResource[] = [];
+  const links: PackageLinks = {
+    initialTarget,
+    onNavigate(registered) {
+      handler = registered;
+      return () => {
+        if (handler === registered) handler = undefined;
+      };
+    },
+    setCurrentResource(resource) {
+      reports.push(resource);
+    },
+    follow(href) {
+      follows.push(href);
+    },
+    async copyLink(resource) {
+      copies.push(resource);
+      return { ok: true };
+    },
+  };
+  /** Delivers a target as the runtime does, with its own abort controller. */
+  const navigate = (target: LinkTarget) => {
+    const controller = new AbortController();
+    if (handler === undefined) throw new Error("no navigation handler registered");
+    const done = Promise.resolve(handler(target, controller.signal));
+    return { controller, done };
+  };
+  /** The committed resources reported, without the clears between them. */
+  const commits = () => reports.filter((report): report is CurrentResource => report !== null);
+  return { links, reports, commits, follows, copies, navigate, registered: () => handler !== undefined };
+}
+
+const HREF = "cloudless://team.cloudless.test.team";
+const file = (path: string, fragment?: string): LinkTarget =>
+  fragment === undefined ? { segments: ["files", ...path.split("/")] } : { segments: ["files", ...path.split("/")], fragment };
+
+describe("addresses and links", () => {
+  const mapped = () => ({ rootGet: () => ({ root: ROOT, pickerAvailable: false }) });
+
+  it("opens the initial target at its heading, over a remembered collapse, and reports it", async () => {
+    const target = file("guides/a10.md", "usage");
+    const shell = fakeLinks(target);
+    const client = fakeClient({ ...mapped(), remembered: { collapsedHeadings: { "guides/a10.md": ["ten", "usage"] } } });
+    const { root, unmount, main, row } = setup(client, { links: shell.links });
+    document.body.append(root.host);
+    expect(shell.registered()).toBe(true);
+    // The runtime delivers the cold target once mount has returned.
+    const { done } = shell.navigate(target);
+    await done;
+
+    expect(main().querySelector(".reader-title")?.textContent).toBe("a10.md");
+    expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
+    expect(main().textContent).not.toContain("Select a file to read it.");
+    expect(root.activeElement?.id).toBe("usage");
+    expect(main().querySelector("#ten")!.parentElement!.dataset.collapsed).toBe("false");
+    expect(main().querySelector("#usage")!.parentElement!.dataset.collapsed).toBe("false");
+    expect(shell.commits()).toEqual([{ target, label: "a10.md" }]);
+
+    await unmount();
+    expect(shell.registered()).toBe(false);
+    root.host.remove();
+  });
+
+  it("aborts a navigation that is still reading when another arrives, and reports only the latest", async () => {
+    const signals = new Map<string, AbortSignal>();
+    const client = fakeClient({
+      ...mapped(),
+      read: (path, signal) => {
+        if (signal !== undefined) signals.set(path, signal);
+        if (path !== "guides/a2.md") return;
+        return new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+        });
+      },
+    });
+    const shell = fakeLinks();
+    const { unmount, main } = setup(client, { links: shell.links });
+    await settle();
+
+    const first = shell.navigate(file("guides/a2.md"));
+    await settle();
+    expect(signals.get("guides/a2.md")?.aborted).toBe(false);
+    // The runtime aborts older work when it delivers a newer target.
+    first.controller.abort();
+    const second = shell.navigate(file("guides/a10.md"));
+    await Promise.all([first.done, second.done]);
+
+    expect(signals.get("guides/a2.md")?.aborted).toBe(true);
+    expect(main().querySelector(".reader-title")?.textContent).toBe("a10.md");
+    expect(main().querySelector("article h1")?.textContent).toBe("Ten");
+    expect(shell.commits()).toEqual([{ target: file("guides/a10.md"), label: "a10.md" }]);
+    await unmount();
+  });
+
+  it("reports each committed document and heading, but not tree movement or collapsing", async () => {
+    const shell = fakeLinks();
+    const { root, unmount, main, row, panel } = setup(fakeClient(mapped()), { links: shell.links });
+    document.body.append(root.host);
+    await settle();
+    expect(shell.commits()).toEqual([]);
+
+    row("a2.md")!.click();
+    await settle();
+    expect(shell.commits()).toEqual([{ target: file("guides/a2.md"), label: "a2.md" }]);
+
+    // Moving the tree cursor and collapsing a section are not history steps.
+    row("a2.md")!.focus();
+    panel().querySelector(".tree-view .tree")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    main().querySelector<HTMLElement>("#notes")!.click();
+    await settle();
+    expect(shell.commits()).toHaveLength(1);
+
+    // Back and Forward deliver targets: another document, then a heading of it.
+    await shell.navigate(file("guides/a10.md")).done;
+    await shell.navigate(file("guides/a10.md", "usage")).done;
+    expect(root.activeElement?.id).toBe("usage");
+    await shell.navigate(file("guides/a2.md", "notes")).done;
+    expect(main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("false");
+    expect(shell.commits()).toEqual([
+      { target: file("guides/a2.md"), label: "a2.md" },
+      { target: file("guides/a10.md"), label: "a10.md" },
+      { target: file("guides/a10.md", "usage"), label: "a10.md" },
+      { target: file("guides/a2.md", "notes"), label: "a2.md" },
+    ]);
+    // A heading the document does not have is not claimed.
+    await shell.navigate(file("guides/a2.md", "nowhere")).done;
+    expect(shell.commits().at(-1)).toEqual({ target: file("guides/a2.md"), label: "a2.md" });
+
+    await unmount();
+    root.host.remove();
+  });
+
+  it.each([
+    ["an unlisted file", file("guides/gone.md")],
+    ["another prefix", { segments: ["documents", "abc"] }],
+    ["a dot segment", { segments: ["files", "..", "a.md"] }],
+  ])("shows %s as not found and clears the current resource", async (_name, target) => {
+    const shell = fakeLinks();
+    const { unmount, main, row } = setup(fakeClient(mapped()), { links: shell.links });
+    await settle();
+    row("a2.md")!.click();
+    await settle();
+
+    await shell.navigate(target).done;
+    expect(main().querySelector('[role="alert"]')?.textContent).toContain("not in the mapped folder");
+    expect(row("a2.md")!.getAttribute("aria-selected")).toBe("false");
+    expect(shell.reports.at(-1)).toBeNull();
+    await unmount();
+  });
+
+  it("follows relative document and fragment links through the Shell", async () => {
+    const shell = fakeLinks();
+    const client = fakeClient(mapped());
+    const { unmount, main, row } = setup(client, { links: shell.links });
+    await settle();
+    row("a2.md")!.click();
+    await settle();
+
+    const link = (text: string) => [...main().querySelectorAll("a")].find((anchor) => anchor.textContent === text)!;
+    link("ten").click();
+    link("below").click();
+    await settle();
+
+    expect(shell.follows).toEqual([`${HREF}/files/guides/a10.md#usage`, `${HREF}/files/guides/a2.md#notes`]);
+    // Following is the Shell's job: the reader stays where it is until a target arrives.
+    expect(main().querySelector(".reader-title")?.textContent).toBe("a2.md");
+    expect(client.calls.filter(({ operation }) => operation === DOCUMENT_READ)).toHaveLength(1);
+    await unmount();
+  });
+
+  it("copies a heading link through the Shell", async () => {
+    const shell = fakeLinks();
+    const { unmount, main, row } = setup(fakeClient(mapped()), { links: shell.links });
+    await settle();
+    row("a10.md")!.click();
+    await settle();
+
+    main().querySelector<HTMLButtonElement>(`#usage .${INLINE_COPY_LINK_CLASS}`)!.click();
+    await settle();
+    expect(shell.copies).toEqual([{ target: file("guides/a10.md", "usage"), label: "a10.md — Usage" }]);
+    expect(main().querySelector("#usage")!.parentElement!.dataset.collapsed).toBe("false");
+    await unmount();
+  });
+
+  it("navigates internally and offers no copy links when mounted without links", async () => {
+    const { unmount, main, row } = setup(fakeClient(mapped()));
+    await settle();
+    row("a2.md")!.click();
+    await settle();
+    expect(main().querySelector(`.${INLINE_COPY_LINK_CLASS}`)).toBeNull();
+
+    [...main().querySelectorAll("a")].find((anchor) => anchor.textContent === "below")!.click();
+    expect(main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("false");
+    await unmount();
   });
 });

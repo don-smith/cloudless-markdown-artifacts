@@ -109,11 +109,18 @@ describe("rendering under the frame's style-src", () => {
       memory,
       lookup: (path) => kinds[path],
       onOpenLink: () => undefined,
+      onCopyHeading: () => ({ ok: true }),
       diagrams: new DiagramRenderer(async () => fakeMermaid()),
     });
     root.append(view.element);
 
     expect(await view.open("guide.md", "markdown")).toBe("shown");
+    expect(root.querySelectorAll(".cloudless-inline-copy-link").length).toBeGreaterThan(0);
+    const copy = root.querySelector<HTMLButtonElement>(".cloudless-inline-copy-link")!;
+    copy.click();
+    for (let index = 0; index < 5; index += 1) await Promise.resolve();
+    // The success indicator swapped the icon, inside the emulated policy.
+    expect(copy.hasAttribute("data-cloudless-copied")).toBe(true);
     await view.settled();
     view.collapseAll();
     view.expandAll();

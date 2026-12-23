@@ -9,6 +9,10 @@
 // - Relative links carry `data-path` and `data-fragment`; external `https:` links keep their
 //   `href` and open in a new browsing context; internal `cloudless:` links keep their `href`
 //   unencoded, as the Cloudless Documents Package does.
+// - Heading ids are addresses (`files/<path>#<id>`). They travel as `data-heading-id` and become
+//   `id`s after sanitizing (`applyHeadingIds`), because DOMPurify's clobbering guard drops ids
+//   such as `body` or `title`. MD Here's slug is kept, bounded at 128 characters as Cloudless
+//   Documents bounds its slugs, and a duplicate takes the first unused `-2`, `-3`… suffix.
 import MarkdownIt from 'markdown-it';
 import taskLists from 'markdown-it-task-lists';
 import { isInternalLinkHref } from '@cloudless/package-ui-sdk';
@@ -45,11 +49,8 @@ export class MarkdownRenderer {
     parser.renderer.rules.heading_open = (tokens, index, options, environment, self) => {
       const token = tokens[index];
       const text = plainText(tokens[index + 1]);
-      const base = headingId(text);
-      const headingIds = (environment?.headingIds as Map<string, number> | undefined) ?? new Map();
-      const seen = (headingIds.get(base) ?? 0) + 1;
-      headingIds.set(base, seen);
-      token.attrSet('id', seen === 1 ? base : `${base}-${seen}`);
+      const allocated = (environment?.headingIds as Set<string> | undefined) ?? new Set<string>();
+      token.attrSet(HEADING_ID_ATTRIBUTE, allocateHeadingId(headingId(text), allocated));
       token.attrSet('tabindex', '-1');
       return defaultHeading
         ? defaultHeading(tokens, index, options, environment, self)
@@ -120,7 +121,7 @@ export class MarkdownRenderer {
   render(markdown: string, documentPath: string): RenderedDocument {
     const { body, frontMatter } = extractFrontMatter(markdown);
     // Heading IDs are scoped to one rendered document, never an earlier document.
-    const ids = new Map<string, number>();
+    const ids = new Set<string>();
     const html = this.parser.render(body, { documentPath, headingIds: ids });
     return { html: sanitizeHtml(html), diagnostics: [], frontMatter };
   }
@@ -135,8 +136,42 @@ function plainText(token: { children?: Array<{ content: string }> | null } | und
   return token?.children?.map((child) => child.content).join('') ?? '';
 }
 
+/** The attribute a heading's id travels in until `applyHeadingIds` makes it the `id`. */
+export const HEADING_ID_ATTRIBUTE = 'data-heading-id';
+
+/** The most Unicode scalars in a heading id, as Cloudless Documents bounds its slugs. */
+export const MAX_HEADING_ID_SCALARS = 128;
+
+/**
+ * MD Here's heading slug: NFC, lower case, letters, numbers, `_` and `-` kept, whitespace runs
+ * become `-`. It is bounded at 128 scalars, without a hyphen left at the cut, and an empty slug is
+ * `section`. Every slug is a valid address fragment: non-empty, with no control characters.
+ */
 export function headingId(value: string): string {
   const normalized = value.normalize('NFC').toLocaleLowerCase().trim();
-  const safe = normalized.replace(/[^\p{L}\p{N}\s_-]/gu, '');
-  return safe.replace(/\s+/g, '-') || 'section';
+  const safe = normalized.replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s+/g, '-');
+  const scalars = [...safe];
+  const bounded = scalars.length > MAX_HEADING_ID_SCALARS
+    ? scalars.slice(0, MAX_HEADING_ID_SCALARS).join('').replace(/-+$/, '')
+    : safe;
+  return bounded || 'section';
+}
+
+/**
+ * The id for a heading with slug `base`: `base` itself, or the first unused `base-2`, `base-3`…
+ * in document order, so a literal "Foo 2" heading never shares an id with a second "Foo".
+ */
+export function allocateHeadingId(base: string, allocated: Set<string>): string {
+  let id = base;
+  for (let suffix = 2; allocated.has(id); suffix += 1) id = `${base}-${suffix}`;
+  allocated.add(id);
+  return id;
+}
+
+/** Makes each heading's `data-heading-id` its `id`. Call it on the sanitized, parsed article. */
+export function applyHeadingIds(root: ParentNode): void {
+  for (const heading of root.querySelectorAll<HTMLElement>(`[${HEADING_ID_ATTRIBUTE}]`)) {
+    heading.id = heading.getAttribute(HEADING_ID_ATTRIBUTE) ?? '';
+    heading.removeAttribute(HEADING_ID_ATTRIBUTE);
+  }
 }

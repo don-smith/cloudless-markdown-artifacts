@@ -54,6 +54,7 @@ The contract declares the reader's operations: `root.get`, `root.set`, `root.cle
 | `ui/src/settings.ts` | The settings view and the folder form it shares with the first-run prompt. |
 | `ui/src/tree-view.ts` | The Files tree: ARIA tree keys, filter, Expand all and Collapse all. |
 | `ui/src/reader-view.ts` | The reader: rendered Markdown with sections and front matter, plain text, images, and read failures. |
+| `ui/src/links.ts` | File and heading addresses, `files/<path>#<heading-id>`, and their validation. |
 | `ui/src/reader-memory.ts` | Collapsed headings and the front-matter disclosure, bounded for `ui_state`. |
 | `ui/src/highlight.ts`, `diagrams.ts` | Shiki code highlighting and Mermaid diagrams under the frame's `style-src`. |
 | `ui/src/reader/` | Pure modules copied from MD Here, each with a provenance header: the Markdown renderer, sanitizer, front matter, sections and link resolver. |
@@ -166,7 +167,7 @@ Use semantic controls and accessible names. Mark purely decorative content outsi
 
 The vendored UI SDK describes mount contract 4. `context.package.tier` is Host-derived admission, not source kind: a local Team override remains Team. Feature-detect optional `context.links`; its absence does not prevent ordinary mounting.
 
-Keep resource paths stable and Package-owned. Reserve the first `_` segment for Shell About and Configuration. Use full IDs, not names. Read the vendored UI SDK README before adopting its parser, Markdown copy helpers, or linking API. A navigation handler observes cancellation, suppresses remembered selection when `initialTarget` exists, and completes on committed presentation rather than remote-content arrival. Report the current resource or null; never preflight rendered links. The Shell supplies copy identity/tier and owns the clipboard. No manifest target registry or new Port is needed.
+Keep resource paths stable and Package-owned. Reserve the first `_` segment for Shell About and Configuration. Use full IDs, not names. This Package's resources are its listed files, addressed by their path relative to the mapped folder (`files/<path segments>`), with a heading id as the fragment (`ui/src/links.ts`), so a renamed or moved file has a new address. Read the vendored UI SDK README before adopting its parser, Markdown copy helpers, or linking API. A navigation handler observes cancellation, suppresses remembered selection when `initialTarget` exists, and completes on committed presentation rather than remote-content arrival. Report the current resource or null; never preflight rendered links. The Shell supplies copy identity/tier and owns the clipboard. No manifest target registry or new Port is needed.
 
 ### Treat P2P and capabilities as explicit dependencies
 

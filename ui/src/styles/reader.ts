@@ -174,6 +174,10 @@ export const READER_STYLES = `
     transition: transform .15s ease;
   }
   section[data-collapsed="true"] > [data-section-toggle]::before { transform: rotate(0deg); }
+  .reader-content .cloudless-inline-copy-link {
+    margin-inline-start: .4em;
+    font-size: 1rem;
+  }
   section[data-collapsed="true"] > :not([data-section-toggle]) { display: none; }
   @media (prefers-reduced-motion: reduce) {
     [data-section-toggle]::before { transition: none; }

@@ -2,10 +2,11 @@
 // Adapted from mdhere@790e6b0:src/lib/markdown/renderer.test.ts
 // Changes: Vitest 5 with happy-dom; the renderer is synchronous and leaves highlighting, diagrams
 // and image loading to the reader view, so those cases check placeholders; adds the table,
-// internal-link and hostile-Markdown cases this copy needs.
+// internal-link and hostile-Markdown cases this copy needs; heading ids travel as
+// `data-heading-id` and are applied after sanitizing, with the Phase 5 slug rule.
 import { describe, expect, it, vi } from 'vitest';
 
-import { MarkdownRenderer } from './renderer';
+import { MarkdownRenderer, applyHeadingIds, headingId } from './renderer';
 
 describe('MarkdownRenderer', () => {
   it('renders GFM features while escaping raw HTML and unsafe protocols', () => {
@@ -51,9 +52,36 @@ describe('MarkdownRenderer', () => {
       'guide.md'
     );
 
-    expect(rendered.html).toContain('<h1 id="héllo-world" tabindex="-1">');
-    expect(rendered.html).toContain('<h2 id="héllo-world-2" tabindex="-1">');
-    expect(rendered.html).toContain('<h1 id="a-heading" tabindex="-1">');
+    expect(rendered.html).toContain('<h1 data-heading-id="héllo-world" tabindex="-1">');
+    expect(rendered.html).toContain('<h2 data-heading-id="héllo-world-2" tabindex="-1">');
+    expect(rendered.html).toContain('<h1 data-heading-id="a-heading" tabindex="-1">');
+  });
+
+  it('gives a duplicate the first unused suffix, so a literal numbered heading never collides', () => {
+    const renderer = MarkdownRenderer.create();
+    const article = document.createElement('article');
+    article.innerHTML = renderer.render('# Foo\n\n# Foo 2\n\n# Foo\n\n# Foo\n\n# !!!\n\n# ???', 'guide.md').html;
+    applyHeadingIds(article);
+
+    expect([...article.querySelectorAll('h1')].map((heading) => heading.id)).toEqual([
+      'foo', 'foo-2', 'foo-3', 'foo-4', 'section', 'section-2'
+    ]);
+    expect(article.querySelector('[data-heading-id]')).toBeNull();
+  });
+
+  it('keeps a heading id that names a document property, which DOMPurify would drop', () => {
+    const renderer = MarkdownRenderer.create();
+    const article = document.createElement('article');
+    article.innerHTML = renderer.render('# Body\n\n## Title\n\n## Cookie', 'guide.md').html;
+    applyHeadingIds(article);
+
+    expect([...article.querySelectorAll('h1, h2')].map((heading) => heading.id)).toEqual(['body', 'title', 'cookie']);
+  });
+
+  it('bounds a heading id at 128 characters without a trailing hyphen', () => {
+    expect(headingId('a'.repeat(200))).toBe('a'.repeat(128));
+    expect(headingId(`${'b'.repeat(127)} tail`)).toBe('b'.repeat(127));
+    expect([...headingId('é'.repeat(300))]).toHaveLength(128);
   });
 
   it('marks Mermaid fences for diagrams and other fences for highlighting', () => {
@@ -153,8 +181,8 @@ describe('MarkdownRenderer', () => {
       'guide.md'
     );
 
-    // DOMPurify drops an id that would clobber a document property, as MD Here expects.
-    expect(rendered.html).toContain('<h1 tabindex="-1">Body</h1>');
+    // The id is applied after sanitizing (see applyHeadingIds), so DOMPurify never drops it.
+    expect(rendered.html).toContain('<h1 data-heading-id="body" tabindex="-1">Body</h1>');
     expect(rendered.html).not.toContain('<script>');
     expect(rendered.frontMatter).toEqual({
       kind: 'warning',

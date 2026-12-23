@@ -10,13 +10,28 @@
  * Each `open` takes a generation number, so the latest one wins: an earlier read that answers late
  * is dropped. Scroll positions are remembered per document for the mount; collapsed headings and
  * the front-matter disclosure go through `ReaderMemory`.
+ *
+ * Heading ids are applied after sanitizing, so each is the heading's address fragment. Relative
+ * and fragment links go to `onOpenLink`, internal `cloudless:` links to `onInternalLink` through
+ * the SDK's `activateInternalLinkAnchors`, and with `onCopyHeading` every heading has a copy-link
+ * button. A heading opened or revealed by address stays revealed when remembered state arrives.
  */
-import { describePackageError, isAbortError, packageErrorCode } from "@cloudless/package-ui-sdk";
+import {
+  INLINE_COPY_HOST_CLASS,
+  activateInternalLinkAnchors,
+  createCopySuccessIndicator,
+  createInlineCopyLink,
+  describePackageError,
+  isAbortError,
+  isInternalLinkHref,
+  packageErrorCode,
+  type InlineCopyResult,
+} from "@cloudless/package-ui-sdk";
 
 import { diagramRenderer } from "./diagrams";
 import { highlight as highlightCode } from "./highlight";
 import type { ReaderMemory } from "./reader-memory";
-import { MarkdownRenderer } from "./reader/renderer";
+import { MarkdownRenderer, applyHeadingIds } from "./reader/renderer";
 import {
   SECTION_SELECTOR,
   SECTION_TOGGLE_SELECTOR,
@@ -59,10 +74,15 @@ export type ReaderViewOptions = Readonly<{
   memory: ReaderMemory;
   /** The kind of a listed file, or `undefined` when the mapped folder lists no such file. */
   lookup(path: string): DocumentKind | undefined;
-  /** A link to another listed file, with the fragment it names, was activated. */
+  /**
+   * A relative link to a listed file, or a fragment link within the shown one, was activated. The
+   * caller follows it: through the Shell, or by opening or revealing it here.
+   */
   onOpenLink(path: string, fragment: string | undefined): void;
   /** An internal `cloudless:` link was activated. Without this, such links do nothing. */
   onInternalLink?(href: string): void;
+  /** Copies the link to a heading. Without this, headings have no copy-link button. */
+  onCopyHeading?(path: string, heading: Readonly<{ id: string; text: string }>): InlineCopyResult | Promise<InlineCopyResult>;
   /** Substitutes for tests. */
   highlight?: typeof highlightCode;
   diagrams?: Readonly<{ render(article: HTMLElement): Promise<void> }>;
@@ -80,6 +100,8 @@ export type ReaderView = Readonly<{
   current(): Readonly<{ path: string; kind: DocumentKind }> | null;
   /** Scrolls to the element with id `fragment`, expanding collapsed sections around it. */
   reveal(fragment: string): boolean;
+  /** Whether the shown document has a heading with id `fragment`. */
+  hasFragment(fragment: string): boolean;
   collapseAll(): void;
   expandAll(): void;
   /** Applies the memory again, after a remembered state arrives. */
@@ -142,6 +164,11 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
   let frontMatter: HTMLDetailsElement | null = null;
   let enhancing: Promise<void> = Promise.resolve();
   let disposed = false;
+  /** Removes the internal-link listeners of the shown article. */
+  let releaseAnchors = (): void => undefined;
+  /** The heading the shown document was opened or last revealed at; it stays revealed. */
+  let pinned: string | undefined;
+  const copySuccess = createCopySuccessIndicator();
   /** Scroll positions by document path, for this mount. */
   const positions = new Map<string, number>();
 
@@ -248,6 +275,27 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
     await Promise.allSettled(tasks);
   };
 
+  /** Gives every heading a copy-link button, when the caller can copy. */
+  const copyButtons = (content: HTMLElement, path: string): void => {
+    const copy = options.onCopyHeading;
+    if (copy === undefined) return;
+    for (const heading of content.querySelectorAll<HTMLElement>("h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]")) {
+      const id = heading.id;
+      const text = (heading.textContent ?? "").replace(/[\s\p{Cc}]+/gu, " ").trim();
+      heading.classList.add(INLINE_COPY_HOST_CLASS);
+      heading.append(createInlineCopyLink({
+        label: `Copy link to heading ${text || id}`,
+        title: "Copy link to this heading",
+        indicator: copySuccess,
+        key: `${path}#${id}`,
+        copy: () => copy(path, { id, text: text || id }),
+      }));
+    }
+  };
+
+  const findHeading = (fragment: string): HTMLElement | undefined =>
+    article === null ? undefined : [...article.querySelectorAll<HTMLElement>("[id]")].find((candidate) => candidate.id === fragment);
+
   const linkTargets = (content: HTMLElement, path: string): void => {
     for (const link of content.querySelectorAll<HTMLAnchorElement>("a[data-path]")) {
       const target = link.dataset.path ?? "";
@@ -273,8 +321,10 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
     content.className = "reader-content";
     // Sanitized Markdown is the only HTML string admitted to the reader DOM.
     content.innerHTML = rendered.html;
+    applyHeadingIds(content);
     sectionize(content);
     linkTargets(content, path);
+    copyButtons(content, path);
     const details = rendered.frontMatter === undefined ? null : frontMatterElement(rendered.frontMatter, memory);
     if (details !== null) page.append(details);
     if (text.trim() === "") content.append(paragraph("This file is empty.", "reader-empty"));
@@ -345,8 +395,11 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
         actions.hidden = true;
         article = null;
         frontMatter = null;
+        releaseAnchors();
         scroller.replaceChildren();
       }
+      pinned = openOptions.fragment;
+      copySuccess.cancel();
 
       let shownPage: Page;
       let outcome: OpenOutcome = "shown";
@@ -369,7 +422,10 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
       article = shownPage.content;
       frontMatter = shownPage.details;
       if (article !== null) applyCollapsed();
+      releaseAnchors();
       scroller.replaceChildren(page);
+      // Internal links are activated only once the sanitized article is in place.
+      releaseAnchors = article === null ? () => undefined : activateInternalLinkAnchors(article, (href) => options.onInternalLink?.(href));
       actions.hidden = sections().length === 0;
       status.textContent = "";
       element.removeAttribute("aria-busy");
@@ -383,15 +439,19 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
     },
 
     reveal(fragment) {
-      if (article === null) return false;
-      const target = [...article.querySelectorAll<HTMLElement>("[id]")].find((candidate) => candidate.id === fragment);
+      const target = findHeading(fragment);
       if (target === undefined) return false;
+      pinned = fragment;
       const collapsedBefore = sections().filter(isSectionCollapsed).length;
       revealAncestors(target);
       if (sections().filter(isSectionCollapsed).length !== collapsedBefore) rememberCollapsed();
       target.focus();
       target.scrollIntoView?.({ block: "start" });
       return true;
+    },
+
+    hasFragment(fragment) {
+      return findHeading(fragment) !== undefined;
     },
 
     collapseAll() {
@@ -403,7 +463,15 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
     },
 
     applyMemory() {
-      if (article !== null) applyCollapsed();
+      if (article !== null) {
+        applyCollapsed();
+        // A heading reached by its address stays in view over a remembered collapse.
+        const target = pinned === undefined ? undefined : findHeading(pinned);
+        if (target !== undefined) {
+          revealAncestors(target);
+          rememberCollapsed();
+        }
+      }
       if (frontMatter !== null) frontMatter.open = memory.frontMatterOpen();
     },
 
@@ -416,6 +484,8 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
       disposed = true;
       generation += 1;
       controller?.abort();
+      releaseAnchors();
+      copySuccess.dispose();
       scroller.removeEventListener("scroll", onScroll);
       scroller.removeEventListener("click", onClick);
       scroller.removeEventListener("error", onImageError, true);
@@ -431,15 +501,10 @@ export function createReaderView(options: ReaderViewOptions): ReaderView {
       const path = link.dataset.path;
       if (path !== undefined) {
         event.preventDefault();
-        const fragment = link.dataset.fragment;
-        if (path === shown?.path) {
-          if (fragment !== undefined) view.reveal(fragment);
-        } else {
-          options.onOpenLink(path, fragment);
-        }
-      } else if (href !== null && /^cloudless:/i.test(href)) {
+        options.onOpenLink(path, link.dataset.fragment);
+      } else if (href !== null && isInternalLinkHref(href)) {
+        // `activateInternalLinkAnchors` follows it; this only keeps the frame from navigating.
         event.preventDefault();
-        options.onInternalLink?.(href);
       } else if (href === null) {
         event.preventDefault();
       }
