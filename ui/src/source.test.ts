@@ -218,6 +218,56 @@ describe("ReaderSource.read", () => {
   });
 });
 
+describe("ReaderSource stories", () => {
+  const OPEN = "markdown-artifacts.story.open";
+  const CLOSE = "markdown-artifacts.story.close";
+  const VIEW = "0".repeat(31) + "1";
+
+  it("opens a story's content view with the caller's signal and closes it by id", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const fake = createFakePackageClient({
+      contract: uiContract,
+      requests: {
+        [OPEN]: (_payload, signal) => {
+          signals.push(signal);
+          return { view: VIEW, url: `cloudless-content://localhost/${VIEW}/Story.html` };
+        },
+        [CLOSE]: () => ({}),
+      },
+    });
+    const source = createReaderSource(fake.client);
+    const controller = new AbortController();
+
+    await expect(source.openStory("guides/Story.html", controller.signal)).resolves.toEqual({
+      view: VIEW,
+      url: `cloudless-content://localhost/${VIEW}/Story.html`,
+    });
+    expect(signals).toEqual([controller.signal]);
+    await expect(source.closeStory(VIEW)).resolves.toBeUndefined();
+    expect(fake.calls.map(({ operation, payload }) => [operation, payload])).toEqual([
+      [OPEN, { path: "guides/Story.html" }],
+      [CLOSE, { view: VIEW }],
+    ]);
+  });
+
+  it("passes on a story's Package error", async () => {
+    const fake = createFakePackageClient({
+      contract: uiContract,
+      requests: {
+        [OPEN]: () => {
+          throw createPackageRequestError({
+            packageError: { code: "markdown-artifacts.story_unavailable", retryable: false, details: { reason: "too_large" } },
+          });
+        },
+      },
+    });
+
+    await expect(createReaderSource(fake.client).openStory("Big.html")).rejects.toMatchObject({
+      packageError: { code: "markdown-artifacts.story_unavailable" },
+    });
+  });
+});
+
 describe("FolderMapping.choose", () => {
   function picker() {
     return createFakePackageClient({ contract: uiContract, subscriptions: { [PICKER]: () => undefined } });

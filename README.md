@@ -43,7 +43,7 @@ Hidden folders are listed. `.git`, `.hg` and `.svn` folders are skipped. Files m
 | Story file types | `css`, `js`, `png`, `jpg`, `gif`, `webp`, referenced from the page's folder or below | Other references are left out. |
 | Stories open at once | 32 | The Host refuses another view. |
 
-The Backend reads text in chunks of 192 KiB and pages the tree in pages of about 200 KiB. A change is reported within about a second. The watcher waits 300 ms for edits to settle, and the whole folder is walked again every 30 seconds in case an event was missed.
+The Backend reads text in chunks of at most 192 KiB, shorter when the text has many characters that JSON escapes, so each response stays within the Host's 256 KiB limit. It pages the tree in pages of about 200 KiB. A change is reported within about a second. The watcher waits 300 ms for edits to settle, and the whole folder is walked again every 30 seconds in case an event was missed.
 
 ## Build and check
 

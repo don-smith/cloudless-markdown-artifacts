@@ -2,8 +2,8 @@
 /**
  * The story view: one HTML story at a time, in a nested `cloudless-content:` frame.
  *
- * `markdown-artifacts.story.open` stages the story in the Backend and opens a content view over
- * it; the frame shows the view's URL. The frame is sandboxed with scripts only, and the sandbox
+ * `ReaderSource.openStory` stages the story and opens a content view over it; the frame shows the
+ * view's URL. The frame is sandboxed with scripts only, and the sandbox
  * is set before its first `src`, so the very first load is already sandboxed. The content
  * scheme also sends its own `sandbox allow-scripts` policy.
  *
@@ -17,14 +17,8 @@
  * disposed. Each `open` takes a generation number, so the latest one wins: a view that arrives
  * after a later `open` is closed at once. Only the caller's signal cancels an open.
  */
-import {
-  describePackageError,
-  isAbortError,
-  typedPackageClient,
-  type PackageClient,
-} from "@cloudless/package-ui-sdk";
+import { describePackageError, isAbortError } from "@cloudless/package-ui-sdk";
 
-import type { PackageContract } from "./contract.generated";
 import {
   STORY_MESSAGE,
   isStoryFocusTreeMessage,
@@ -32,6 +26,7 @@ import {
   validateStoryPosition,
 } from "./reader/story-navigation";
 import type { OpenOutcome } from "./reader-view";
+import type { ReaderSource } from "./source";
 
 export type StoryOpenOptions = Readonly<{
   /** An element id to scroll to once the story loads. */
@@ -43,7 +38,7 @@ export type StoryOpenOptions = Readonly<{
 }>;
 
 export type StoryViewOptions = Readonly<{
-  client: PackageClient;
+  source: Pick<ReaderSource, "openStory" | "closeStory">;
   /** A relative link in the story was clicked: `path` is relative to the mapped folder. */
   onLink(path: string, fragment: string | undefined): void;
   /** Escape was pressed in the story. */
@@ -92,7 +87,7 @@ function palette(documentElement: HTMLElement): Record<string, string> {
 }
 
 export function createStoryView(options: StoryViewOptions): StoryView {
-  const client = typedPackageClient<PackageContract>(options.client);
+  const { source } = options;
 
   const element = document.createElement("section");
   element.className = "reader-view story-view";
@@ -127,7 +122,7 @@ export function createStoryView(options: StoryViewOptions): StoryView {
 
   const closeView = (view: string | undefined): void => {
     if (view === undefined) return;
-    void client.request("markdown-artifacts.story.close", { view }).catch(() => undefined);
+    void source.closeStory(view).catch(() => undefined);
   };
 
   const post = (message: unknown): void => {
@@ -210,11 +205,7 @@ export function createStoryView(options: StoryViewOptions): StoryView {
       let opened: { view: string; url: string };
       try {
         // A later open does not cancel this request: its view is closed once it arrives.
-        opened = await client.request(
-          "markdown-artifacts.story.open",
-          { path },
-          openOptions.signal === undefined ? undefined : { signal: openOptions.signal },
-        );
+        opened = await source.openStory(path, openOptions.signal);
       } catch (error) {
         if (expected !== generation || disposed || isAbortError(error)) return "superseded";
         removeFrame();

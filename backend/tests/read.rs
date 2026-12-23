@@ -25,6 +25,9 @@ async fn read(harness: &mut Harness, path: &str, offset: u64) -> Value {
         .unwrap()
 }
 
+/// The Host's limit on one encoded UI response (`MAX_UI_PAYLOAD_BYTES` in the Package contract).
+const MAX_UI_PAYLOAD_BYTES: usize = 256 * 1024;
+
 async fn refused(harness: &mut Harness, operation: &str, payload: Value) -> (String, bool, Value) {
     let error = harness.request(operation, payload).await.unwrap_err();
     (
@@ -45,6 +48,15 @@ async fn read_whole(harness: &mut Harness, path: &str) -> (Vec<u8>, Vec<u64>) {
         offsets.push(offset);
         let text = chunk["text"].as_str().unwrap();
         assert!(text.len() <= CHUNK_BYTES, "a chunk holds at most 192 KiB");
+        let encoded = serde_json::to_vec(&chunk).unwrap().len();
+        assert!(
+            encoded <= MAX_UI_PAYLOAD_BYTES,
+            "the response at offset {offset} encodes to {encoded} bytes"
+        );
+        assert!(
+            !text.is_empty() || chunk["nextOffset"].is_null(),
+            "every chunk makes progress"
+        );
         assert_eq!(chunk["size"], first["size"]);
         assert_eq!(chunk["mtime"], first["mtime"]);
         bytes.extend_from_slice(text.as_bytes());
@@ -109,6 +121,44 @@ async fn a_large_file_rebuilds_byte_for_byte_across_a_character_on_the_chunk_bou
         .await;
         assert_eq!(code, INVALID_OFFSET, "offset {offset}");
         assert!(!retryable);
+    }
+    harness.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escape_heavy_files_stay_within_the_hosts_response_limit() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // Each JSON-escapes to two bytes per byte (`\n`, `\"`) or six (`\u0001`).
+    let newlines = vec![b'\n'; 600_000];
+    let quotes = vec![b'"'; 600_000];
+    let controls = vec![0x01; 300_000];
+    // Quoted CSV with an ANSI escape and multibyte characters, so cuts land beside characters
+    // of every width.
+    let mut mixed = String::new();
+    let mut row = 0;
+    while mixed.len() < 900_000 {
+        mixed.push_str(&format!(
+            "\"{row}\",\"\u{1b}[31mé\u{1b}[0m\",\"中😀\\\"\t\"\r\n"
+        ));
+        row += 1;
+    }
+    let files: [(&str, &[u8]); 4] = [
+        ("newlines.txt", &newlines),
+        ("quotes.csv", &quotes),
+        ("controls.log", &controls),
+        ("mixed.csv", mixed.as_bytes()),
+    ];
+    for (name, bytes) in files {
+        write(&root.path().join(name), bytes);
+    }
+    let mut harness = active(data.path()).await;
+    map(&mut harness, root.path()).await;
+
+    for (name, bytes) in files {
+        let (joined, offsets) = read_whole(&mut harness, name).await;
+        assert_eq!(joined, bytes, "{name} rebuilds byte for byte");
+        assert!(offsets.len() > 1, "{name} takes more than one chunk");
     }
     harness.shutdown().await.unwrap();
 }

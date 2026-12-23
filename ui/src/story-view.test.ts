@@ -1,32 +1,35 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options {"settings":{"navigation":{"disableChildFrameNavigation":true}}}
-import { createFakePackageClient, createPackageRequestError } from "@cloudless/package-ui-sdk/testing";
-import type { PackageValue } from "@cloudless/package-ui-sdk";
+import { createPackageRequestError } from "@cloudless/package-ui-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import uiContract from "../../ui-contract.json";
 import { STORY_MESSAGE } from "./reader/story-navigation";
+import type { ReaderSource, ReaderStory } from "./source";
 import { createStoryView, type StoryView } from "./story-view";
 
-const OPEN = "markdown-artifacts.story.open";
-const CLOSE = "markdown-artifacts.story.close";
+const OPEN = "openStory";
+const CLOSE = "closeStory";
 const view = (index: number) => index.toString(16).padStart(32, "0");
 
-function fakeClient(overrides: { open?: (path: string) => Promise<PackageValue> | PackageValue } = {}) {
+type Call = { operation: typeof OPEN | typeof CLOSE; payload: { path: string } | { view: string }; signal?: AbortSignal };
+
+/** A fake `ReaderSource` for stories: it records each call and opens numbered views. */
+function fakeSource(overrides: { open?: (path: string) => Promise<ReaderStory> | ReaderStory } = {}) {
   let opened = 0;
-  return createFakePackageClient({
-    contract: uiContract,
-    requests: {
-      [OPEN]: (payload: PackageValue) => {
-        const path = (payload as { path: string }).path;
-        if (overrides.open !== undefined) return overrides.open(path);
-        opened += 1;
-        const name = path.slice(path.lastIndexOf("/") + 1);
-        return { view: view(opened), url: `cloudless-content://localhost/${view(opened)}/${name}` };
-      },
-      [CLOSE]: () => ({}),
+  const calls: Call[] = [];
+  const source: Pick<ReaderSource, "openStory" | "closeStory"> = {
+    async openStory(path, signal) {
+      calls.push({ operation: OPEN, payload: { path }, ...(signal === undefined ? {} : { signal }) });
+      if (overrides.open !== undefined) return await overrides.open(path);
+      opened += 1;
+      const name = path.slice(path.lastIndexOf("/") + 1);
+      return { view: view(opened), url: `cloudless-content://localhost/${view(opened)}/${name}` };
     },
-  });
+    async closeStory(closed) {
+      calls.push({ operation: CLOSE, payload: { view: closed } });
+    },
+  };
+  return { source, calls };
 }
 
 let story: StoryView | undefined;
@@ -37,11 +40,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function setup(client = fakeClient()) {
+function setup(client = fakeSource()) {
   const onLink = vi.fn();
   const onFocusTree = vi.fn();
   const onFragment = vi.fn();
-  story = createStoryView({ client: client.client, onLink, onFocusTree, onFragment });
+  story = createStoryView({ source: client.source, onLink, onFocusTree, onFragment });
   document.body.append(story.element);
   const frame = () => story!.element.querySelector("iframe");
   const send = (data: unknown, source: MessageEventSource | null = frame()?.contentWindow ?? null) =>
@@ -49,7 +52,7 @@ function setup(client = fakeClient()) {
   return { client, onLink, onFocusTree, onFragment, frame, send, story };
 }
 
-const calls = (client: ReturnType<typeof fakeClient>, operation: string) =>
+const calls = (client: ReturnType<typeof fakeSource>, operation: string) =>
   client.calls.filter((call) => call.operation === operation).map((call) => call.payload);
 
 describe("story view", () => {
@@ -167,27 +170,40 @@ describe("story view", () => {
   });
 
   it("closes a view that arrives after a later open", async () => {
-    let release: ((value: PackageValue) => void) | undefined;
+    let release: (() => void) | undefined;
     let count = 0;
-    const client = fakeClient({
+    const client = fakeSource({
       open: (path) => {
         count += 1;
         const value = { view: view(count), url: `cloudless-content://localhost/${view(count)}/${path}` };
-        return count === 1 ? new Promise((resolve) => { release = () => resolve(value); }) : value;
+        return count === 1 ? new Promise<ReaderStory>((resolve) => { release = () => resolve(value); }) : value;
       },
     });
     const { frame } = setup(client);
     const first = story!.open("Slow.html");
     await vi.waitFor(() => expect(release).toBeDefined());
     expect(await story!.open("Fast.html")).toBe("shown");
-    release!({});
+    release!();
     expect(await first).toBe("superseded");
     await vi.waitFor(() => expect(calls(client, CLOSE)).toEqual([{ view: view(1) }]));
     expect(frame()!.src).toContain("/Fast.html");
   });
 
+  it("passes the caller's signal to the source and treats its abort as superseded", async () => {
+    const controller = new AbortController();
+    const client = fakeSource({
+      open: () => {
+        controller.abort();
+        throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      },
+    });
+    setup(client);
+    expect(await story!.open("Story.html", { signal: controller.signal })).toBe("superseded");
+    expect(client.calls[0]?.signal).toBe(controller.signal);
+  });
+
   it("shows why a story cannot open", async () => {
-    const client = fakeClient({
+    const client = fakeSource({
       open: () => {
         throw createPackageRequestError({
           packageError: { code: "markdown-artifacts.story_unavailable", retryable: false, details: { reason: "too_large" } },

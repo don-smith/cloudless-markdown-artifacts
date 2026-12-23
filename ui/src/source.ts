@@ -42,6 +42,9 @@ export type ReaderTree = Readonly<{
 /** One text file, read whole. */
 export type ReaderDocument = Readonly<{ path: string; text: string; size: number; mtime: number }>;
 
+/** An HTML story staged and opened as a content view: `url` is what its frame shows. */
+export type ReaderStory = Readonly<{ view: string; url: string }>;
+
 /** What changed in the mapped folder. */
 export type ReaderChange = PackageContract["subscriptions"]["markdown-artifacts.changed"]["event"];
 
@@ -54,6 +57,10 @@ export interface ReaderSource {
   read(path: string, signal?: AbortSignal): Promise<ReaderDocument>;
   /** One image as a `data:` URL. */
   asset(path: string, signal?: AbortSignal): Promise<string>;
+  /** Stages the HTML story at `path` and opens a content view over it. */
+  openStory(path: string, signal?: AbortSignal): Promise<ReaderStory>;
+  /** Closes a content view `openStory` opened. */
+  closeStory(view: string): Promise<void>;
   /** Calls `handler` for each change. Resolves with the function that stops listening. */
   onChanged(handler: (change: ReaderChange) => void): Promise<() => Promise<void>>;
 }
@@ -168,6 +175,13 @@ export function createReaderSource(packageClient: PackageClient): ReaderSource {
     },
     async asset(path, signal) {
       return (await client.request("markdown-artifacts.asset.read", { path }, options(signal))).dataUrl;
+    },
+    async openStory(path, signal) {
+      const { view, url } = await client.request("markdown-artifacts.story.open", { path }, options(signal));
+      return { view, url };
+    },
+    async closeStory(view) {
+      await client.request("markdown-artifacts.story.close", { view });
     },
     async onChanged(handler) {
       const subscription = await client.subscribe("markdown-artifacts.changed", {}, handler);

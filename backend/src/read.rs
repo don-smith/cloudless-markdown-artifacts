@@ -1,7 +1,10 @@
 //! Reading text files and images from the mapped folder.
 //!
 //! A text file is read in chunks of at most [`CHUNK_BYTES`], each cut on a UTF-8 character
-//! boundary, so every chunk is valid text and the chunks join to the file's exact bytes. The first
+//! boundary, so every chunk is valid text and the chunks join to the file's exact bytes. A chunk
+//! also ends before its JSON-escaped text passes [`CHUNK_ENCODED_BYTES`], so an escape-heavy
+//! file (quoted CSV, short lines, control characters) still answers within the Host's 256 KiB
+//! limit on one encoded response. The first
 //! chunk checks the whole file is UTF-8, so a file that is not text fails before any of it shows.
 //! An image is read whole, at most [`MAX_IMAGE_BYTES`], and returned as a `data:` URL whose media
 //! type comes from the file's own first bytes, never its name.
@@ -30,6 +33,10 @@ pub const INVALID_OFFSET: &str = "markdown-artifacts.invalid_offset";
 /// The most bytes one `document.read` chunk holds (the contract's `text.maxLength` in characters
 /// is the same number, and a character is at least one byte).
 pub const CHUNK_BYTES: usize = 192 * 1024;
+/// The most bytes one chunk's `text` takes once serialized as a JSON string, quotes included. The
+/// Host refuses an encoded response over 256 KiB (`MAX_UI_PAYLOAD_BYTES`) and fails the mount;
+/// the last KiB is left for the rest of the response (`size`, `mtime`, `nextOffset` and keys).
+pub const CHUNK_ENCODED_BYTES: usize = 255 * 1024;
 /// The largest text file the reader reads: 10 MiB, the contract's `size` maximum.
 pub const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
 /// The largest image `asset.read` returns. Its base64 `data:` URL, prefix included, stays within
@@ -104,6 +111,37 @@ pub fn chunk_end(buffer: &[u8], limit: usize) -> usize {
         end -= 1;
     }
     if end == 0 { limit } else { end }
+}
+
+/// The bytes `byte` takes inside a JSON string as `serde_json` writes it: `"`, `\` and the
+/// control characters with a short escape take two, other control characters take six
+/// (`\u00XX`), and every other byte, DEL and non-ASCII included, is written as it is.
+#[must_use]
+pub const fn escaped_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+        0x00..=0x1F => 6,
+        _ => 1,
+    }
+}
+
+/// Where a chunk of `buffer`, which starts on a character boundary, ends: at most `raw_limit`
+/// bytes in, before its text serialized as a JSON string (quotes included) passes
+/// `encoded_budget`, and moved back to the start of a character as [`chunk_end`] does.
+#[must_use]
+pub fn encoded_chunk_end(buffer: &[u8], raw_limit: usize, encoded_budget: usize) -> usize {
+    let scan = buffer.len().min(raw_limit);
+    let mut used = 2;
+    let mut end = 0;
+    while end < scan {
+        let cost = escaped_len(buffer[end]);
+        if used + cost > encoded_budget {
+            break;
+        }
+        used += cost;
+        end += 1;
+    }
+    chunk_end(buffer, end)
 }
 
 /// Reads all of `file`, checking for cancellation between blocks.
@@ -181,7 +219,7 @@ pub fn document(
     if buffer.first().is_some_and(|byte| is_continuation(*byte)) {
         return Err(invalid_offset());
     }
-    let end = chunk_end(&buffer, CHUNK_BYTES);
+    let end = encoded_chunk_end(&buffer, CHUNK_BYTES, CHUNK_ENCODED_BYTES);
     let text = std::str::from_utf8(&buffer[..end]).map_err(|_| not_text())?;
     let next = offset + end as u64;
     Ok(Chunk {
@@ -309,6 +347,51 @@ mod tests {
             1,
             "a lone continuation run is left to the UTF-8 check"
         );
+    }
+
+    /// The length `serde_json` gives `text` as a JSON string, quotes included.
+    fn encoded(text: &[u8]) -> usize {
+        serde_json::to_vec(std::str::from_utf8(text).unwrap())
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn escaped_lengths_match_serde_json() {
+        for byte in 0..=0x7F_u8 {
+            assert_eq!(escaped_len(byte) + 2, encoded(&[byte]), "byte {byte:#04x}");
+        }
+        assert_eq!(encoded("é😀".as_bytes()), 2 + 6, "non-ASCII is not escaped");
+    }
+
+    #[test]
+    fn an_encoded_chunk_ends_within_its_budget_on_a_character() {
+        // Plain text: the raw limit binds, as before.
+        assert_eq!(encoded_chunk_end(b"abcdef", 4, 100), 4);
+        assert_eq!(encoded_chunk_end(b"abc", 4, 100), 3);
+        // Budget 8 is the quotes and six bytes: exactly six plain bytes, three newlines, or one
+        // `\u0001`.
+        assert_eq!(encoded_chunk_end(b"abcdefgh", 100, 8), 6);
+        assert_eq!(encoded_chunk_end(b"\n\n\n\n", 100, 8), 3);
+        assert_eq!(encoded_chunk_end(b"\"\\\"\\", 100, 8), 3);
+        assert_eq!(encoded_chunk_end(b"\x01\x01", 100, 8), 1);
+        // A six-byte escape that would cross the budget starts the next chunk.
+        assert_eq!(encoded_chunk_end(b"abc\x01", 100, 8), 3);
+        // A character the budget would split starts the next chunk.
+        assert_eq!(encoded_chunk_end("abcd😀".as_bytes(), 100, 8), 4);
+        assert_eq!(encoded_chunk_end("abcd😀".as_bytes(), 100, 10), 8);
+        for budget in 2..40 {
+            let text = "a\"é\n😀\u{1}中\\x".repeat(3);
+            let end = encoded_chunk_end(text.as_bytes(), 100, budget);
+            assert!(
+                encoded(&text.as_bytes()[..end]) <= budget,
+                "budget {budget}"
+            );
+            assert!(
+                std::str::from_utf8(&text.as_bytes()[..end]).is_ok(),
+                "budget {budget}"
+            );
+        }
     }
 
     #[test]

@@ -147,7 +147,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
         }),
   });
   const story = createStoryView({
-    client: context.client,
+    source,
     onLink: (path, fragment) => follow(path, fragment),
     onFocusTree: () => treeView.focus(),
     onFragment: (path, fragment) => {
