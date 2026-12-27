@@ -190,6 +190,22 @@ pub fn document(
     offset: u64,
     cancel: &CancellationToken,
 ) -> Result<Chunk, BackendError> {
+    document_page(path, offset, CHUNK_BYTES, CHUNK_ENCODED_BYTES, cancel)
+}
+
+/// Reads the chunk of the text file at `path` that starts at `offset`, as [`document`] does, with
+/// at most `raw_limit` bytes whose JSON-escaped text takes at most `encoded_budget` bytes.
+///
+/// # Errors
+///
+/// As [`document`].
+pub fn document_page(
+    path: &Path,
+    offset: u64,
+    raw_limit: usize,
+    encoded_budget: usize,
+    cancel: &CancellationToken,
+) -> Result<Chunk, BackendError> {
     let mut file = File::open(path).map_err(|error| io_error(&error))?;
     let metadata = file.metadata().map_err(|error| io_error(&error))?;
     if !metadata.is_file() {
@@ -214,12 +230,12 @@ pub fn document(
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| io_error(&error))?;
         // One byte past the chunk shows whether the chunk would end inside a character.
-        read_up_to(&mut file, CHUNK_BYTES + 1)?
+        read_up_to(&mut file, raw_limit + 1)?
     };
     if buffer.first().is_some_and(|byte| is_continuation(*byte)) {
         return Err(invalid_offset());
     }
-    let end = encoded_chunk_end(&buffer, CHUNK_BYTES, CHUNK_ENCODED_BYTES);
+    let end = encoded_chunk_end(&buffer, raw_limit, encoded_budget);
     let text = std::str::from_utf8(&buffer[..end]).map_err(|_| not_text())?;
     let next = offset + end as u64;
     Ok(Chunk {
@@ -298,6 +314,23 @@ fn is_svg(bytes: &[u8]) -> bool {
 /// shows (`details.reason` is `not_an_image`); `too_large` past [`MAX_IMAGE_BYTES`];
 /// `storage_failed`; or `cancelled`.
 pub fn image(path: &Path, cancel: &CancellationToken) -> Result<Image, BackendError> {
+    let (media, bytes) = image_bytes(path, cancel)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(Image {
+        data_url: format!("data:{media};base64,{encoded}"),
+        size: bytes.len() as u64,
+    })
+}
+
+/// Reads the image at `path`, as [`image`] does, and returns its media type and bytes.
+///
+/// # Errors
+///
+/// As [`image`].
+pub fn image_bytes(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(&'static str, Vec<u8>), BackendError> {
     let mut file = File::open(path).map_err(|error| io_error(&error))?;
     let metadata = file.metadata().map_err(|error| io_error(&error))?;
     if !metadata.is_file() {
@@ -319,11 +352,7 @@ pub fn image(path: &Path, cancel: &CancellationToken) -> Result<Image, BackendEr
     let media = sniff_image(&bytes).ok_or_else(|| {
         BackendError::new(crate::NOT_FOUND, false, json!({ "reason": "not_an_image" }))
     })?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(Image {
-        data_url: format!("data:{media};base64,{encoded}"),
-        size: bytes.len() as u64,
-    })
+    Ok((media, bytes))
 }
 
 #[cfg(test)]

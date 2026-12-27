@@ -11,12 +11,14 @@
 //! in chunks and listed images whole ([`read`]). While a folder is mapped and the Package is
 //! active, a watcher and a periodic rescan keep the index current and send `changed` ([`watch`]).
 //! An HTML story is staged into the Package Data Directory and shown through a
-//! `cloudless.content-views` view ([`story`]).
+//! `cloudless.content-views` view ([`story`]). Agents list and read the same folder through the
+//! read-only Port Contract ([`ports`]).
 
 pub mod index;
 pub mod paths;
 pub mod picker;
 pub mod picker_helper;
+pub mod ports;
 pub mod read;
 pub mod root;
 pub mod story;
@@ -660,7 +662,7 @@ async fn activate(
 /// The Package Backend.
 #[must_use]
 pub fn router() -> Router<State> {
-    Router::new(|activation| async move {
+    let router = Router::new(|activation| async move {
         activate(activation.data_directory(), activation.cancellation()).await
     })
     .on_suspend(|state: Arc<State>| async move {
@@ -718,5 +720,6 @@ pub fn router() -> Router<State> {
                 .unwrap_or_else(PoisonError::into_inner) = Some(request.state);
             Ok(Empty {})
         },
-    )
+    );
+    ports::register(router)
 }

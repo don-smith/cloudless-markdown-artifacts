@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "$defs": {
+    "relativePath": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^/]" },
+    "folderName": { "type": "string", "minLength": 1, "maxLength": 1024 },
+    "folderPath": { "type": "string", "minLength": 1, "maxLength": 4096 },
+    "rootId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "revision": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "entryOffset": { "type": "integer", "minimum": 0, "maximum": 50000 },
+    "byteOffset": { "type": "integer", "minimum": 0, "maximum": 10485760 },
+    "fileSize": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "mtime": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+    "kind": { "type": "string", "enum": ["folder", "markdown", "html", "text", "image"] },
+    "entry": { "type": "object", "additionalProperties": false, "required": ["path", "kind", "size"], "properties": {
+      "path": { "$ref": "#/$defs/relativePath" },
+      "kind": { "$ref": "#/$defs/kind" },
+      "size": { "anyOf": [{ "$ref": "#/$defs/fileSize" }, { "type": "null" }] }
+    } },
+    "diagnostic": { "type": "object", "additionalProperties": false, "required": ["code"], "properties": {
+      "code": { "type": "string", "pattern": "^markdown-artifacts\\.[a-z][a-z0-9_]{0,63}$" },
+      "message": { "type": "string", "maxLength": 512 }
+    } }
+  },
+  "contracts": [{
+    "identity": "team.cloudless.markdown-artifacts", "major": 1, "minor": 0,
+    "description": "Markdown artifacts: one read-only folder of Markdown, HTML, text and image files that the Person chose on this computer. Agents list the folder and read its documents and images. Nothing here writes, and the folder cannot be chosen or changed through these Ports.",
+    "ports": [
+      {
+        "name": "runtime.guide", "kind": "query",
+        "description": "Read the Markdown Artifacts guide: what the folder is, how to list it and read documents and images page by page, the limits, and the errors.",
+        "request": { "type": "object", "additionalProperties": false },
+        "response": { "type": "object", "additionalProperties": false, "required": ["markdown"], "properties": {
+          "markdown": { "type": "string", "maxLength": 32768 }
+        } }
+      },
+      {
+        "name": "root.get", "kind": "query",
+        "description": "Whether the Person chose a folder, and its ID and folder name. Only a Person sees the folder's full path; an Agent gets null. Errors: markdown-artifacts.root_invalid, markdown-artifacts.root_unavailable.",
+        "request": { "type": "object", "additionalProperties": false },
+        "response": { "type": "object", "additionalProperties": false, "required": ["configured", "rootId", "name", "path"], "properties": {
+          "configured": { "type": "boolean" },
+          "rootId": { "anyOf": [{ "$ref": "#/$defs/rootId" }, { "type": "null" }] },
+          "name": { "anyOf": [{ "$ref": "#/$defs/folderName" }, { "type": "null" }] },
+          "path": { "anyOf": [{ "$ref": "#/$defs/folderPath" }, { "type": "null" }] }
+        } }
+      },
+      {
+        "name": "tree.list", "kind": "query",
+        "description": "List the folder's listed folders and files in tree order (folders first, natural order), one page at a time: path relative to the folder, kind, and size (null for a folder). Pass revision and nextOffset as offset for the next page. Errors: markdown-artifacts.root_not_set, root_unavailable, revision_changed (start again from offset 0), invalid_offset.",
+        "request": { "type": "object", "additionalProperties": false, "properties": {
+          "revision": { "$ref": "#/$defs/revision" },
+          "offset": { "$ref": "#/$defs/entryOffset" }
+        } },
+        "response": { "type": "object", "additionalProperties": false, "required": ["revision", "entries", "offset", "nextOffset", "truncated", "diagnostics"], "properties": {
+          "revision": { "$ref": "#/$defs/revision" },
+          "entries": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/entry" } },
+          "offset": { "$ref": "#/$defs/entryOffset" },
+          "nextOffset": { "anyOf": [{ "$ref": "#/$defs/entryOffset" }, { "type": "null" }] },
+          "truncated": { "type": "boolean" },
+          "diagnostics": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/diagnostic" } }
+        } }
+      },
+      {
+        "name": "document.read", "kind": "query",
+        "description": "Read one listed Markdown, HTML or text file as UTF-8, one page at a time. offset is a byte offset; pass nextOffset for the next page until it is null, and start again from 0 if size or mtime changes. Errors: markdown-artifacts.root_not_set, outside_root, not_found, not_text, too_large, invalid_offset.",
+        "request": { "type": "object", "additionalProperties": false, "required": ["path"], "properties": {
+          "path": { "$ref": "#/$defs/relativePath" },
+          "offset": { "$ref": "#/$defs/byteOffset" }
+        } },
+        "response": { "type": "object", "additionalProperties": false, "required": ["path", "kind", "offset", "nextOffset", "size", "mtime", "text"], "properties": {
+          "path": { "$ref": "#/$defs/relativePath" },
+          "kind": { "type": "string", "enum": ["markdown", "html", "text"] },
+          "offset": { "$ref": "#/$defs/byteOffset" },
+          "nextOffset": { "anyOf": [{ "$ref": "#/$defs/byteOffset" }, { "type": "null" }] },
+          "size": { "$ref": "#/$defs/byteOffset" },
+          "mtime": { "$ref": "#/$defs/mtime" },
+          "text": { "type": "string", "maxLength": 98304 }
+        } }
+      },
+      {
+        "name": "asset.read", "kind": "query",
+        "description": "Read one listed image as base64, one page at a time: its media type from its bytes, size, and the bytes from offset. Pass nextOffset for the next page until it is null; join the decoded bytes. Errors: markdown-artifacts.root_not_set, outside_root, not_found, too_large, invalid_offset.",
+        "request": { "type": "object", "additionalProperties": false, "required": ["path"], "properties": {
+          "path": { "$ref": "#/$defs/relativePath" },
+          "offset": { "type": "integer", "minimum": 0, "maximum": 180000 }
+        } },
+        "response": { "type": "object", "additionalProperties": false, "required": ["path", "mediaType", "offset", "nextOffset", "size", "base64"], "properties": {
+          "path": { "$ref": "#/$defs/relativePath" },
+          "mediaType": { "type": "string", "enum": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml"] },
+          "offset": { "type": "integer", "minimum": 0, "maximum": 180000 },
+          "nextOffset": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 180000 }, { "type": "null" }] },
+          "size": { "type": "integer", "minimum": 0, "maximum": 180000 },
+          "base64": { "type": "string", "maxLength": 98304, "pattern": "^[A-Za-z0-9+/]*={0,2}$" }
+        } }
+      }
+    ]
+  }]
+}
