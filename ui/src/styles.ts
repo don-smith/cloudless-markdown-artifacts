@@ -50,7 +50,19 @@ export const PACKAGE_STYLES = `
   .reader > h1, .reader > p { margin: 0; }
   .reader > button { align-self: flex-start; }
   .document-path, .mapped-path { font-family: var(--cloudless-font-mono); overflow-wrap: anywhere; }
-  .folder-form > button { align-self: flex-start; }
+  .folder-form > button, .folder-sync > button, .unmap-controls > button { align-self: flex-start; }
+  .cloudless-stack > .mapped-path { margin: 0; }
+  .folder-sync { min-width: 0; font-variant-numeric: tabular-nums; }
+  .folder-sync p { margin: 0; overflow-wrap: anywhere; }
+  .folder-sync strong + p { margin-top: .3rem; }
+  .folder-sync progress { width: 100%; height: .65rem; accent-color: var(--cloudless-color-accent); }
+  .folder-sync summary { cursor: pointer; color: var(--cloudless-color-accent); }
+  .folder-sync details > :not(summary) { margin-block: .6rem 0; }
+  .folder-sync details .mapped-path { font-size: .875rem; }
+  .folder-sync ul { padding-inline-start: 1.25rem; overflow-wrap: anywhere; }
+  .folder-sync details details { margin: .5rem 0 0 .75rem; }
+  .folder-sync details details ul { max-height: 16rem; overflow: auto; }
+  .folder-sync [hidden], .cloudless-section[hidden] { display: none; }
   .folder-form label { display: flex; flex-direction: column; gap: .25rem; flex: 1 1 20rem; }
   .folder-form .cloudless-inline { align-items: flex-end; }
   .folder-path { font-family: var(--cloudless-font-mono); }

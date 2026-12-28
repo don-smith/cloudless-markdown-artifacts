@@ -9,12 +9,14 @@ import {
   type PackageUnmount,
 } from "@cloudless/package-ui-sdk";
 
-import type { Root } from "./contract.generated";
+import type { Root, SyncStatus } from "./contract.generated";
+import { privateSync } from "./private-sync";
 import { createFolderMapping, ROOT_INVALID, type FolderMapping } from "./source";
 import { PACKAGE_STYLES } from "./styles";
 
 /** What each stable refusal means to the person, by error code or `details.reason`. */
 const REFUSALS: Readonly<Record<string, string>> = {
+  "markdown-artifacts.disconnect_first": "Disconnect sync before unmapping or replacing this folder.",
   not_absolute: "Enter a full path that starts with /.",
   not_found: "No folder exists at that path.",
   not_a_directory: "That path is a file. Choose a folder.",
@@ -23,8 +25,8 @@ const REFUSALS: Readonly<Record<string, string>> = {
   inside_data_directory: "That folder is inside Markdown Artifacts' own data folder. Choose another folder.",
   contains_data_directory: "That folder contains Markdown Artifacts' own data folder. Choose a folder inside it.",
   unsupported_schema:
-    "The saved folder mapping was written by a newer version of Markdown Artifacts. Map a folder again, or clear the mapping.",
-  corrupt_record: "The saved folder mapping cannot be read. Map a folder again, or clear the mapping.",
+    "The saved folder mapping was written by a newer version of Markdown Artifacts. Map a folder again, or unmap it.",
+  corrupt_record: "The saved folder mapping cannot be read. Map a folder again, or unmap it.",
   "markdown-artifacts.storage_failed": "The folder mapping could not be saved. Try again.",
   "markdown-artifacts.picker_unavailable": "The folder chooser is not available here. Type the folder's path instead.",
   "markdown-artifacts.picker_busy": "A folder chooser is already open.",
@@ -87,7 +89,7 @@ export function createFolderForm(options: {
   row.append(label, save);
   const help = document.createElement("p");
   help.className = "cloudless-help";
-  help.textContent = "Markdown Artifacts only reads this folder. It never changes it.";
+  help.textContent = "This folder stays local unless you choose Sync across my devices in Settings.";
   form.append(row, help);
 
   const status = document.createElement("p");
@@ -151,7 +153,7 @@ export function createFolderForm(options: {
 
 /**
  * Mounts the settings view, which the Shell shows in the Package's Configuration tab: the mapped
- * folder, Clear, and the folder form.
+ * folder, its sync state, and the local-only mapping controls.
  */
 export function mountSettings(context: PackageMountContext): PackageUnmount {
   const cleanupKit = installPackageUiKit(context.root);
@@ -160,6 +162,7 @@ export function mountSettings(context: PackageMountContext): PackageUnmount {
   const pending = new AbortController();
   let unmounted = false;
   let form: FolderForm | undefined;
+  let syncView: AbortController | undefined;
 
   const page = document.createElement("main");
   page.className = "cloudless-page cloudless-page--readable";
@@ -170,7 +173,7 @@ export function mountSettings(context: PackageMountContext): PackageUnmount {
   title.textContent = "Folder";
   const subtitle = document.createElement("p");
   subtitle.className = "cloudless-page-subtitle";
-  subtitle.textContent = "The folder on this computer that Markdown Artifacts reads. It never changes the folder.";
+  subtitle.textContent = "Read a folder on this computer. Two-way sync with your other devices is optional.";
   header.append(title, subtitle);
 
   const current = document.createElement("section");
@@ -201,11 +204,16 @@ export function mountSettings(context: PackageMountContext): PackageUnmount {
   page.append(header, current, choose);
   context.root.append(page);
 
-  const clearButton = (): HTMLButtonElement => {
+  const unmapControls = (): HTMLElement => {
+    const controls = document.createElement("div");
+    controls.className = "cloudless-stack unmap-controls";
+    const hint = document.createElement("p");
+    hint.className = "cloudless-help";
+    hint.textContent = "Unmapping removes the folder from this reader and keeps your files on disk.";
     const clear = document.createElement("button");
     clear.type = "button";
     clear.className = "cloudless-control cloudless-control--secondary";
-    clear.textContent = "Clear";
+    clear.textContent = "Unmap folder";
     clear.addEventListener("click", () => {
       clear.disabled = true;
       void mapping
@@ -216,13 +224,21 @@ export function mountSettings(context: PackageMountContext): PackageUnmount {
         .catch((error: unknown) => {
           if (unmounted || isAbortError(error)) return;
           clear.disabled = false;
-          showProblem(describeRefusal(error), true);
+          const problem = document.createElement("p");
+          problem.setAttribute("role", "alert");
+          problem.textContent = describeRefusal(error);
+          currentBody.querySelector('[role="alert"]')?.remove();
+          currentBody.append(problem);
         });
     });
-    return clear;
+    controls.append(clear, hint);
+    return controls;
   };
 
-  function showRoot(root: Root | null): void {
+  function showRoot(root: Root | null, sync?: SyncStatus): void {
+    syncView?.abort();
+    choose.hidden = false;
+    subtitle.hidden = false;
     if (root === null) {
       const none = document.createElement("p");
       none.textContent = "No folder mapped.";
@@ -232,7 +248,15 @@ export function mountSettings(context: PackageMountContext): PackageUnmount {
     const path = document.createElement("p");
     path.className = "mapped-path";
     path.textContent = root.path;
-    currentBody.replaceChildren(path, clearButton());
+    syncView = new AbortController();
+    const local = document.createElement("div");
+    const view = privateSync(context.client, root, syncView.signal, sync, available => {
+      choose.hidden = !available;
+      subtitle.hidden = !available;
+      local.hidden = !available;
+      local.replaceChildren(...(available ? [unmapControls()] : []));
+    });
+    currentBody.replaceChildren(path, view, local);
   }
 
   function showProblem(message: string, clearable: boolean): void {
@@ -241,21 +265,21 @@ export function mountSettings(context: PackageMountContext): PackageUnmount {
     alert.setAttribute("role", "alert");
     alert.textContent = message;
     currentBody.replaceChildren(alert);
-    if (clearable) currentBody.append(clearButton());
+    if (clearable) currentBody.append(unmapControls());
+    choose.hidden = !clearable;
   }
 
   const showForm = (pickerAvailable: boolean): void => {
     form?.dispose();
     form = createFolderForm({ mapping, pickerAvailable, onMapped: (root) => showRoot(root) });
     choose.append(form.element);
-    choose.hidden = false;
   };
 
   void mapping
     .get(pending.signal)
     .then((state) => {
       if (unmounted) return;
-      showRoot(state.root);
+      showRoot(state.root, state.privateSync);
       showForm(state.pickerAvailable);
     })
     .catch((error: unknown) => {
@@ -270,6 +294,7 @@ export function mountSettings(context: PackageMountContext): PackageUnmount {
   return () => {
     if (unmounted) return;
     unmounted = true;
+    syncView?.abort();
     pending.abort();
     form?.dispose();
     page.remove();

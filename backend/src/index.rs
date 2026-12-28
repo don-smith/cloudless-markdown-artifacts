@@ -313,6 +313,29 @@ pub fn scan(
             skipped += 1;
             continue;
         };
+        // The walk can use a rule file that excludes its own name (for
+        // example `*`). Discover configuration in visited directories only;
+        // never add it to the reader tree, or follow a rule-file symlink.
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            for name in IGNORE_FILES {
+                let path = entry.path().join(name);
+                match path.symlink_metadata() {
+                    Ok(meta) if meta.is_file() => {
+                        if let Some(relative) =
+                            path.strip_prefix(root).ok().and_then(paths::display)
+                        {
+                            ignore_files.push(relative);
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(_) => skipped += 1,
+                }
+            }
+            continue;
+        }
         // Folders are listed through the files inside them; symlinks and special files never.
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
@@ -329,10 +352,6 @@ pub fn scan(
         let Some((ancestors, name)) = split(&relative) else {
             continue;
         };
-        if IGNORE_FILES.contains(&name) {
-            ignore_files.push(relative.clone());
-            continue;
-        }
         let Some(kind) = classify(name) else {
             continue;
         };

@@ -266,7 +266,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
     });
     present(
       heading("Choose a folder to read"),
-      paragraph("Markdown Artifacts lists a folder on this computer and reads its Markdown files. It never changes the folder."),
+      paragraph("Choose a local folder to read. To sync it with your other devices, open Settings after mapping it."),
       prompt.element,
     );
     const navigation = context.navigation;

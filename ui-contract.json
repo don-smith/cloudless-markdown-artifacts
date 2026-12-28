@@ -1,6 +1,34 @@
 {
   "schemaVersion": 1,
   "$defs": {
+    "scopeId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "syncProgress": {
+      "type": "object", "additionalProperties": false,
+      "required": ["synced", "remaining", "largeImages", "largeDocuments", "ignored", "skipped", "failed", "unavailable", "conflicts"],
+      "properties": {
+        "synced": { "type": "integer", "minimum": 0 },
+        "remaining": { "type": "integer", "minimum": 0 },
+        "largeImages": { "type": "integer", "minimum": 0 },
+        "largeDocuments": { "type": "integer", "minimum": 0 },
+        "ignored": { "type": "integer", "minimum": 0 },
+        "protectedRule": { "type": "string", "maxLength": 4096 },
+        "skipped": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "unavailable": { "type": "integer", "minimum": 0 },
+        "conflicts": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "syncStatus": {
+      "type": "object", "additionalProperties": false,
+      "required": ["active", "scopeId", "message", "recovery"],
+      "properties": {
+        "active": { "type": "boolean" },
+        "scopeId": { "anyOf": [{ "$ref": "#/$defs/scopeId" }, { "type": "null" }] },
+        "message": { "type": "string", "maxLength": 512 },
+        "recovery": { "type": "string", "maxLength": 4096 },
+        "progress": { "$ref": "#/$defs/syncProgress" }
+      }
+    },
     "panelLayout": {
       "type": "object",
       "maxProperties": 16,
@@ -156,6 +184,59 @@
     }
   },
   "requests": {
+    "markdown-artifacts.sync.ignored": {
+      "request": {
+        "type": "object", "additionalProperties": false, "required": ["rootId"],
+        "properties": {
+          "rootId": { "$ref": "#/$defs/rootId" },
+          "group": { "type": "string", "enum": ["rules", "unsupported", "links"] },
+          "after": { "type": "string", "maxLength": 4096 }
+        }
+      },
+      "response": {
+        "type": "object", "additionalProperties": false,
+        "required": ["rules", "unsupported", "links", "paths", "more", "partial"],
+        "properties": {
+          "rules": { "type": "integer", "minimum": 0 },
+          "unsupported": { "type": "integer", "minimum": 0 },
+          "links": { "type": "integer", "minimum": 0 },
+          "paths": { "type": "array", "maxItems": 100, "items": { "type": "string", "maxLength": 4096 } },
+          "more": { "type": "boolean" },
+          "partial": { "type": "boolean" }
+        }
+      }
+    },
+    "markdown-artifacts.sync.status": {
+      "request": { "type": "object", "additionalProperties": false, "required": ["rootId"], "properties": { "rootId": { "$ref": "#/$defs/rootId" } } },
+      "response": { "$ref": "#/$defs/syncStatus" }
+    },
+    "markdown-artifacts.sync.discover": {
+      "request": {
+        "type": "object", "additionalProperties": false,
+        "properties": { "after": { "$ref": "#/$defs/scopeId" } }
+      },
+      "response": {
+        "type": "object", "additionalProperties": false, "required": ["scopes", "next"],
+        "properties": {
+          "scopes": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/scopeId" } },
+          "next": { "anyOf": [{ "$ref": "#/$defs/scopeId" }, { "type": "null" }] }
+        }
+      }
+    },
+    "markdown-artifacts.sync.connect": {
+      "request": {
+        "type": "object", "additionalProperties": false, "required": ["rootId", "scopeId"],
+        "properties": {
+          "rootId": { "$ref": "#/$defs/rootId" },
+          "scopeId": { "anyOf": [{ "$ref": "#/$defs/scopeId" }, { "type": "null" }] }
+        }
+      },
+      "response": { "$ref": "#/$defs/syncStatus" }
+    },
+    "markdown-artifacts.sync.disconnect": {
+      "request": { "type": "object", "additionalProperties": false, "required": ["rootId"], "properties": { "rootId": { "$ref": "#/$defs/rootId" } } },
+      "response": { "$ref": "#/$defs/syncStatus" }
+    },
     "markdown-artifacts.root.get": {
       "request": {
         "type": "object",
@@ -182,7 +263,8 @@
           },
           "pickerAvailable": {
             "type": "boolean"
-          }
+          },
+          "privateSync": { "$ref": "#/$defs/syncStatus" }
         }
       }
     },

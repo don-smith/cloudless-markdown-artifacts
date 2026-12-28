@@ -35,6 +35,13 @@ pub const SUPPORTED_VERSIONS: &[CapabilityVersion] = &[
         superseded: false,
     },
     CapabilityVersion {
+        family: "cloudless.principals",
+        major: 2,
+        min_minor: 0,
+        max_minor: 0,
+        superseded: false,
+    },
+    CapabilityVersion {
         family: "cloudless.agent-binding",
         major: 1,
         min_minor: 0,
@@ -73,14 +80,14 @@ pub const SUPPORTED_VERSIONS: &[CapabilityVersion] = &[
         family: "cloudless.synchronization.blobs",
         major: 1,
         min_minor: 0,
-        max_minor: 1,
+        max_minor: 2,
         superseded: false,
     },
     CapabilityVersion {
         family: "cloudless.synchronization.immutable-record-log",
         major: 1,
         min_minor: 0,
-        max_minor: 1,
+        max_minor: 2,
         superseded: false,
     },
 ];

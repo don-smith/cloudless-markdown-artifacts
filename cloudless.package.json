@@ -1,12 +1,13 @@
 {
   "schemaVersion": 1,
   "identity": "team.cloudless.markdown-artifacts",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "presentation": {
     "displayName": "Markdown Artifacts",
-    "description": "Read Markdown artifacts from a folder on this computer."
+    "description": "Read a local folder and optionally sync it with your other devices."
   },
   "protocol": { "major": 1, "minMinor": 0, "maxMinor": 1 },
+  "activation": "eager",
   "backends": [
     {
       "target": "aarch64-apple-darwin",
@@ -29,6 +30,8 @@
   },
   "portContract": { "path": "ports.json", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" },
   "capabilities": [
+    { "identity": "cloudless.synchronization.immutable-record-log", "major": 1, "minMinor": 2, "maxMinor": 2 },
+    { "identity": "cloudless.synchronization.blobs", "major": 1, "minMinor": 2, "maxMinor": 2 },
     { "identity": "cloudless.content-views", "major": 1, "minMinor": 0, "maxMinor": 0 }
   ]
 }

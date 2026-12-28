@@ -6,7 +6,7 @@
 //! The router owns the protocol. This file owns the product: what an operation means, what is
 //! stored, and which error code an author-visible failure carries.
 //!
-//! One folder can be mapped ([`root`]), read-only. Its index ([`index`]) is built by the first
+//! One folder can be mapped ([`root`]), read-only unless private sync is enabled. Its index ([`index`]) is built by the first
 //! `tree.snapshot` or rescan after the folder is mapped, and paged to the UI. Text files are read
 //! in chunks and listed images whole ([`read`]). While a folder is mapped and the Package is
 //! active, a watcher and a periodic rescan keep the index current and send `changed` ([`watch`]).
@@ -22,10 +22,11 @@ pub mod ports;
 pub mod read;
 pub mod root;
 pub mod story;
+mod sync;
 pub mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cloudless_package_sdk::capabilities::content_views::{
@@ -132,6 +133,7 @@ pub struct State {
     ui_state: Mutex<Option<UiState>>,
     shared: Arc<Shared>,
     worker: watch::Worker,
+    sync: sync::Manager,
     /// Serializes writes to `root.json`, whose temporary file name is fixed.
     writes: tokio::sync::Mutex<()>,
     picker: picker::Picker,
@@ -175,6 +177,8 @@ pub struct Shared {
     walks: tokio::sync::Mutex<()>,
     /// Every `changed` subscriber's source.
     changes: broadcast::Sender<watch::Change>,
+    /// Rule edits need not change the reader tree. Wake sync independently.
+    rules_changed: tokio::sync::Notify,
     /// Watcher hints for the worker.
     marks: watch::Marks,
     /// Which watched paths can change the listing, from the last walk's ignore files.
@@ -190,6 +194,7 @@ impl Shared {
             catalog: Mutex::new(index::Catalog::default()),
             walks: tokio::sync::Mutex::new(()),
             changes: broadcast::channel(watch::CHANGE_BACKLOG).0,
+            rules_changed: tokio::sync::Notify::new(),
             marks: watch::Marks::default(),
             filter: Mutex::new(Arc::default()),
             watch_failure: Mutex::new(None),
@@ -284,6 +289,8 @@ impl From<root::RootRecord> for RootView {
 struct RootGetResponse {
     root: Option<RootView>,
     picker_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private_sync: Option<sync::Status>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,6 +351,7 @@ async fn root_get(context: Context<State>, _: Empty) -> Result<RootGetResponse, 
     Ok(RootGetResponse {
         root,
         picker_available: picker::available(),
+        private_sync: context.state().sync.active().await,
     })
 }
 
@@ -353,6 +361,7 @@ async fn root_set(
 ) -> Result<RootSetResponse, BackendError> {
     let state = context.state().clone();
     let _write = state.writes.lock().await;
+    state.sync.allow_remap().await?;
     let previous = match state.shared.mapping() {
         Mapping::Set(record) => Some(record),
         _ => None,
@@ -384,6 +393,7 @@ async fn root_set(
 async fn root_clear(context: Context<State>, _: Empty) -> Result<Empty, BackendError> {
     let state = context.state().clone();
     let _write = state.writes.lock().await;
+    state.sync.allow_remap().await?;
     let data_directory = state.data_directory.clone();
     context
         .blocking(move |_| root::remove(&data_directory))
@@ -632,10 +642,9 @@ async fn changed(context: Context<State>, _: Empty) -> Result<EventSubscription,
     Ok(subscription)
 }
 
-async fn activate(
-    data_directory: &Path,
-    cancel: &cloudless_package_sdk::CancellationToken,
-) -> Result<State, BackendError> {
+async fn activate(activation: cloudless_package_sdk::Activation) -> Result<State, BackendError> {
+    let data_directory = activation.data_directory();
+    let cancel = activation.cancellation();
     let directory = data_directory.to_owned();
     let mapping = cloudless_package_sdk::blocking(cancel, move |_| {
         Ok(match root::load(&directory) {
@@ -646,6 +655,8 @@ async fn activate(
     })
     .await?;
     let shared = Arc::new(Shared::new(mapping));
+    let sync = sync::Manager::new(&activation);
+    sync.resume(&shared).await?;
     let worker = watch::Worker::default();
     worker.restart(&shared).await;
     Ok(State {
@@ -653,6 +664,7 @@ async fn activate(
         ui_state: Mutex::new(None),
         shared,
         worker,
+        sync,
         writes: tokio::sync::Mutex::new(()),
         picker: picker::Picker::default(),
         stories: tokio::sync::Mutex::default(),
@@ -662,64 +674,65 @@ async fn activate(
 /// The Package Backend.
 #[must_use]
 pub fn router() -> Router<State> {
-    let router = Router::new(|activation| async move {
-        activate(activation.data_directory(), activation.cancellation()).await
-    })
-    .on_suspend(|state: Arc<State>| async move {
-        state.worker.stop().await;
-        Ok(())
-    })
-    .on_resume(|state: Arc<State>| async move {
-        state.worker.resume(&state.shared).await;
-        Ok(())
-    })
-    .on_dispose(|state: Arc<State>| async move {
-        state.worker.stop().await;
-        Ok(())
-    })
-    .request(ROOT_GET, root_get)
-    .request(ROOT_SET, root_set)
-    .request(ROOT_CLEAR, root_clear)
-    .request(TREE_SNAPSHOT, tree_snapshot)
-    .request(DOCUMENT_READ, document_read)
-    .request(ASSET_READ, asset_read)
-    .request(STORY_OPEN, story_open)
-    .request(STORY_CLOSE, story_close)
-    .subscription(PICKER_CHOOSE, picker_choose)
-    .subscription(CHANGED, changed)
-    .request(
-        UI_STATE_GET,
-        |context: Context<State>, _: Empty| async move {
-            let state = context
-                .state()
-                .ui_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            Ok(UiStateResponse { state })
-        },
-    )
-    .request(
-        UI_STATE_PUT,
-        |context: Context<State>, request: UiStatePutRequest| async move {
-            // The Host validates the contract's bounds first; this keeps memory bounded regardless.
-            if !request.state.within_bounds() {
-                return Err(BackendError::new(
-                    UI_STATE_TOO_LARGE,
-                    false,
-                    serde_json::json!({
-                        "panels": MAX_LAYOUT_PANELS,
-                        "documents": MAX_REMEMBERED_DOCUMENTS,
-                    }),
-                ));
-            }
-            *context
-                .state()
-                .ui_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(request.state);
-            Ok(Empty {})
-        },
-    );
-    ports::register(router)
+    let router = Router::new(activate)
+        .on_suspend(|state: Arc<State>| async move {
+            state.sync.stop().await;
+            state.worker.stop().await;
+            Ok(())
+        })
+        .on_resume(|state: Arc<State>| async move {
+            state.sync.resume(&state.shared).await?;
+            state.worker.resume(&state.shared).await;
+            Ok(())
+        })
+        .on_dispose(|state: Arc<State>| async move {
+            state.sync.stop().await;
+            state.worker.stop().await;
+            Ok(())
+        })
+        .request(ROOT_GET, root_get)
+        .request(ROOT_SET, root_set)
+        .request(ROOT_CLEAR, root_clear)
+        .request(TREE_SNAPSHOT, tree_snapshot)
+        .request(DOCUMENT_READ, document_read)
+        .request(ASSET_READ, asset_read)
+        .request(STORY_OPEN, story_open)
+        .request(STORY_CLOSE, story_close)
+        .subscription(PICKER_CHOOSE, picker_choose)
+        .subscription(CHANGED, changed)
+        .request(
+            UI_STATE_GET,
+            |context: Context<State>, _: Empty| async move {
+                let state = context
+                    .state()
+                    .ui_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(UiStateResponse { state })
+            },
+        )
+        .request(
+            UI_STATE_PUT,
+            |context: Context<State>, request: UiStatePutRequest| async move {
+                // The Host validates the contract's bounds first; this keeps memory bounded regardless.
+                if !request.state.within_bounds() {
+                    return Err(BackendError::new(
+                        UI_STATE_TOO_LARGE,
+                        false,
+                        serde_json::json!({
+                            "panels": MAX_LAYOUT_PANELS,
+                            "documents": MAX_REMEMBERED_DOCUMENTS,
+                        }),
+                    ));
+                }
+                *context
+                    .state()
+                    .ui_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(request.state);
+                Ok(Empty {})
+            },
+        );
+    ports::register(sync::register(router))
 }

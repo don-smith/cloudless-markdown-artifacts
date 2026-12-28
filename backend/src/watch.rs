@@ -103,7 +103,7 @@ impl Filter {
     /// `/`-separated relative paths `ignore_files`. Blocking: it reads them.
     #[must_use]
     pub fn new(root: &Path, ignore_files: &[String]) -> Self {
-        let mut ignores: Vec<(PathBuf, Gitignore)> = ignore_files
+        let mut ignores: Vec<_> = ignore_files
             .iter()
             .filter_map(|relative| {
                 let file = root.join(relative);
@@ -111,13 +111,16 @@ impl Filter {
                 let mut builder = GitignoreBuilder::new(&folder);
                 // A line that cannot be parsed is skipped, as the walk skips it.
                 let _ = builder.add(&file);
-                Some((folder, builder.build().ok()?))
+                let priority = (file.ends_with(".ignore"), folder.components().count());
+                Some((priority, (folder, builder.build().ok()?)))
             })
             .collect();
-        ignores.sort_by_key(|(folder, _)| std::cmp::Reverse(folder.components().count()));
+        // `.ignore` has precedence over `.gitignore`; within each kind
+        // the nearest directory wins.
+        ignores.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
         Self {
             root: root.to_path_buf(),
-            ignores,
+            ignores: ignores.into_iter().map(|(_, entry)| entry).collect(),
         }
     }
 
@@ -145,6 +148,22 @@ impl Filter {
         if path.is_file() && name.is_none_or(|name| index::classify(name).is_none()) {
             return false;
         }
+        self.allowed(path, folder)
+    }
+
+    /// Rule files control their own directory, but cannot enter a subtree
+    /// excluded by an ancestor, even if it does not exist here yet.
+    pub fn admits_rule(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        parent
+            .ancestors()
+            .take_while(|p| *p != self.root)
+            .all(|p| self.allowed(p, true))
+    }
+
+    fn allowed(&self, path: &Path, folder: bool) -> bool {
         for (base, ignore) in &self.ignores {
             if !path.starts_with(base) || path == base {
                 continue;
@@ -318,6 +337,13 @@ fn start(root: &Path, shared: Weak<Shared>) -> notify::Result<RecommendedWatcher
             Ok(event) if !relevant(&event.kind) => false,
             Ok(event) if event.paths.is_empty() => true,
             Ok(event) => {
+                if event.paths.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| index::IGNORE_FILES.contains(&n))
+                }) {
+                    shared.rules_changed.notify_one();
+                }
                 let filter = shared.filter();
                 event.paths.iter().any(|path| filter.admits(path))
             }

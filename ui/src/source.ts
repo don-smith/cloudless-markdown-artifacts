@@ -5,7 +5,7 @@ import {
   type PackageRequestError,
 } from "@cloudless/package-ui-sdk";
 
-import type { Diagnostic, EntryKind, PackageContract, Root, TreeEntry } from "./contract.generated";
+import type { Diagnostic, EntryKind, PackageContract, Root, SyncStatus, TreeEntry } from "./contract.generated";
 
 /**
  * The reader's data seam.
@@ -66,7 +66,7 @@ export interface ReaderSource {
 }
 
 /** The mapping and whether this build has a native folder chooser. */
-export type MappingState = Readonly<{ root: Root | null; pickerAvailable: boolean }>;
+export type MappingState = Readonly<{ root: Root | null; pickerAvailable: boolean; privateSync?: SyncStatus }>;
 
 export interface FolderMapping {
   get(signal?: AbortSignal): Promise<MappingState>;

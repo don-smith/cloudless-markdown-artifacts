@@ -167,6 +167,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "rfd",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

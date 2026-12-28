@@ -31,7 +31,30 @@ export type Root = {
 
 export type RootId = string;
 
+export type ScopeId = string;
+
 export type StoryView = string;
+
+export type SyncProgress = {
+  readonly "conflicts": number;
+  readonly "failed": number;
+  readonly "ignored": number;
+  readonly "largeDocuments": number;
+  readonly "largeImages": number;
+  readonly "protectedRule"?: string;
+  readonly "remaining": number;
+  readonly "skipped": number;
+  readonly "synced": number;
+  readonly "unavailable": number;
+};
+
+export type SyncStatus = {
+  readonly "active": boolean;
+  readonly "message": string;
+  readonly "progress"?: SyncProgress;
+  readonly "recovery": string;
+  readonly "scopeId": ScopeId | null;
+};
 
 export type TreeEntry = {
   readonly "depth": number;
@@ -67,6 +90,7 @@ export type PackageContract = {
     readonly "markdown-artifacts.root.clear": { readonly request: Record<string, never>; readonly response: Record<string, never> };
     readonly "markdown-artifacts.root.get": { readonly request: Record<string, never>; readonly response: {
         readonly "pickerAvailable": boolean;
+        readonly "privateSync"?: SyncStatus;
         readonly "root": Root | null;
       } };
     readonly "markdown-artifacts.root.set": { readonly request: {
@@ -83,6 +107,34 @@ export type PackageContract = {
         readonly "url": string;
         readonly "view": StoryView;
       } };
+    readonly "markdown-artifacts.sync.connect": { readonly request: {
+        readonly "rootId": RootId;
+        readonly "scopeId": ScopeId | null;
+      }; readonly response: SyncStatus };
+    readonly "markdown-artifacts.sync.disconnect": { readonly request: {
+        readonly "rootId": RootId;
+      }; readonly response: SyncStatus };
+    readonly "markdown-artifacts.sync.discover": { readonly request: {
+        readonly "after"?: ScopeId;
+      }; readonly response: {
+        readonly "next": ScopeId | null;
+        readonly "scopes": readonly ScopeId[];
+      } };
+    readonly "markdown-artifacts.sync.ignored": { readonly request: {
+        readonly "after"?: string;
+        readonly "group"?: "rules" | "unsupported" | "links";
+        readonly "rootId": RootId;
+      }; readonly response: {
+        readonly "links": number;
+        readonly "more": boolean;
+        readonly "partial": boolean;
+        readonly "paths": readonly string[];
+        readonly "rules": number;
+        readonly "unsupported": number;
+      } };
+    readonly "markdown-artifacts.sync.status": { readonly request: {
+        readonly "rootId": RootId;
+      }; readonly response: SyncStatus };
     readonly "markdown-artifacts.tree.snapshot": { readonly request: {
         readonly "cursor"?: string;
         readonly "revision"?: Revision;
