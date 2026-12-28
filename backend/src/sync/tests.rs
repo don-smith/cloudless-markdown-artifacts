@@ -46,7 +46,9 @@ impl Transport for Store {
 }
 
 fn device(dir: &Path, name: &str) -> Replica {
-    let folder = dir.join(name);
+    // Sync refuses a folder whose path is not canonical. macOS temporary folders sit under
+    // /var, a symbolic link to /private/var, so resolve it first.
+    let folder = dir.canonicalize().unwrap().join(name);
     fs::create_dir(&folder).unwrap();
     Replica {
         binding: Binding {
