@@ -68,6 +68,32 @@ Before a remote replacement or deletion, the receiving device backs up the displ
 
 The Backend reads text in chunks of at most 192 KiB, shorter when the text has many characters that JSON escapes, so each response stays within the Host's 256 KiB limit. It pages the tree in pages of about 200 KiB. A change is reported within about a second. The watcher waits 300 ms for edits to settle, and the whole folder is walked again every 30 seconds in case an event was missed.
 
+## Install
+
+Install the latest release with one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/don-smith/cloudless-package-ci/main/install-package.sh | sh -s cloudless-markdown-artifacts
+```
+
+The script downloads the build for your computer (macOS on Apple silicon, or Linux on x86_64), checks it against the release's `SHA256SUMS`, and unzips it into `~/cloudless/desktop/packages/team.cloudless.markdown-artifacts/`. It asks before it creates that folder. Then, in Cloudless, install the Package from that folder. To update, run the command again and reload the Package in Cloudless.
+
+On a headless Linux Host, add `--headless`: it installs the build without GTK into `~/cloudless/headless/packages/`. There is no **Choose folder…** button there; type folder paths instead.
+
+To install without the script:
+
+1. Download the zip for your computer from the [latest release](https://github.com/don-smith/cloudless-markdown-artifacts/releases/latest).
+2. Unzip it into `~/cloudless/desktop/packages/`, which gives `~/cloudless/desktop/packages/team.cloudless.markdown-artifacts/`.
+3. On macOS, clear the download quarantine, or Gatekeeper blocks the unsigned Backend when Cloudless starts it:
+
+   ```sh
+   xattr -dr com.apple.quarantine ~/cloudless/desktop/packages/team.cloudless.markdown-artifacts
+   ```
+
+4. In Cloudless, install the Package from that folder.
+
+Releases are built by the shared [Cloudless Package CI](https://github.com/don-smith/cloudless-package-ci) workflow. To release, set the same version in `cloudless.package.json` and `package.json`, run the **Package** workflow on `main` from the Actions tab, then push a `v<version>` tag.
+
 ## Build and check
 
 Run these commands from this project, not from a Cloudless checkout. The qualified Node version is 24.20.0.
