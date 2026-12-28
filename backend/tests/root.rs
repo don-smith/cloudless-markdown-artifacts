@@ -39,7 +39,9 @@ async fn a_valid_folder_is_stored_canonically_and_survives_a_restart() {
 
     let before = harness.request(ROOT_GET, empty()).await.unwrap();
     assert_eq!(before["root"], Value::Null);
-    assert_eq!(before["pickerAvailable"], json!(false));
+    // macOS builds always include the chooser; Linux builds only with the GTK feature.
+    let chooser = cfg!(any(target_os = "macos", feature = "linux-desktop-picker"));
+    assert_eq!(before["pickerAvailable"], json!(chooser));
 
     // A path with a `..` in it is canonicalized before it is stored.
     let roundabout = parent.path().join("library/../library");
