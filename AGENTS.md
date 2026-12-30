@@ -2,6 +2,22 @@
 
 This repository contains the standalone Cloudless Package `team.cloudless.markdown-artifacts`. Read this file before changing its contract, Backend, UI, persisted data, dependencies, or build output.
 
+## MyFlow and Cloudless Workspaces
+
+This repository uses MyFlow, an artifact-led development workflow. Two Cloudless Workspaces support it:
+
+- **MyFlow** provides the MyFlow skill set. Its Markdown Artifacts Package shows and syncs the workstream artifacts.
+- **Cloudless** holds this project's content: Backlog tickets, Documents, Exhibits and everything else.
+
+The `myflow` command decides where artifacts are stored. Run `myflow map discover --cwd <git-root>` from any checkout to find this repository's map and workstreams, and read them from disk. Do not commit them here.
+
+To get ready:
+
+1. Join the MyFlow skill set in the **MyFlow** Workspace.
+2. Run `myflow doctor`, and apply each fix it reports.
+
+If `myflow` is not found, run `node <skill set folder>/skills/myflow/scripts/cli.mjs setup` once, then run `myflow doctor` again.
+
 ## The system this Package joins
 
 Cloudless is a local-first, peer-to-peer team workspace. A team can use one desktop application while Packages provide separate product capabilities.
