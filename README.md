@@ -6,7 +6,7 @@ Before you ask an AI agent to change the Package, have it read [`AGENTS.md`](AGE
 
 ## What it does
 
-- **Files tree.** The Files panel lists the mapped folder, folders first, in natural order. You can filter it by name or path, use Expand all and Collapse all, and move through it with the arrow keys, Home, End, Enter and Space. Only the rows in view are drawn, so a large folder stays responsive.
+- **Files tree.** The Files panel lists the mapped folder, folders first, in natural order. You can filter it by name or path, use Expand all and Collapse all, and move through it with the arrow keys, Home, End, Enter and Space. Only the rows in view are drawn, so a large folder stays responsive. Folders start collapsed. The tree remembers which folders are open until you close Cloudless. Opening a document also opens the folders that contain it.
 - **Reader.** Markdown shows with its front matter as "Document details", collapsible heading sections, highlighted code, Mermaid diagrams, tables, task lists and images from the folder. Other text files show as plain text. Image files show as images.
 - **Addresses.** Each file and heading has a Cloudless link, `files/<path>#<heading>`. Relative links open the target file, Back and Forward move between documents, and each heading has a copy-link button.
 - **Live refresh.** When files are created, changed, renamed or removed, the tree updates in place. The open document is read again and keeps its scroll position and collapsed sections.

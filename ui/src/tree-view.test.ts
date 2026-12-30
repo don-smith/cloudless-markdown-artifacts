@@ -209,6 +209,41 @@ describe("tree view", () => {
     expect(labels()).toEqual(before);
   });
 
+  it("reveals a file in its folders, with the cursor on it, without taking focus", () => {
+    setup();
+    const input = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    input.focus();
+    view!.reveal("Guides/Advanced/Deep Dive.md");
+    expect(labels()).toEqual(["Guides", "Advanced", "Deep Dive.md", "Welcome.md", "Reference", "notes.txt"]);
+    expect(row("Deep Dive.md").getAttribute("aria-selected")).toBe("true");
+    expect(rows().filter((candidate) => candidate.tabIndex === 0)).toEqual([row("Deep Dive.md")]);
+    expect(document.activeElement).toBe(input);
+
+    // Marking the open file again, or listing again, leaves a folder closed by hand alone.
+    row("Guides").click();
+    view!.setSelected("Guides/Advanced/Deep Dive.md");
+    view!.setTree(tree);
+    expect(labels()).toEqual(["Guides", "Reference", "notes.txt"]);
+  });
+
+  it("reveals behind an active filter, and shows the file once the filter is cleared", () => {
+    setup();
+    filter("deep");
+    row("Deep Dive.md").focus();
+    view!.reveal("Guides/Advanced/Deep Dive.md");
+    expect(labels()).toEqual(["Guides", "Advanced", "Deep Dive.md"]);
+    expect(document.activeElement).toBe(row("Deep Dive.md"));
+
+    // A file outside the filter, such as one a link opened, leaves the filtered cursor and focus alone.
+    view!.reveal("Reference/API.md");
+    expect(labels()).toEqual(["Guides", "Advanced", "Deep Dive.md"]);
+    expect(document.activeElement).toBe(row("Deep Dive.md"));
+
+    filter("");
+    expect(labels()).toEqual(["Guides", "Advanced", "Deep Dive.md", "Welcome.md", "Reference", "API.md", "notes.txt"]);
+    expect(rows().filter((candidate) => candidate.tabIndex === 0)).toEqual([row("API.md")]);
+  });
+
   it("collapses and expands every folder", () => {
     setupExpanded();
     view!.setSelected("Guides/Advanced/Deep Dive.md");
@@ -336,6 +371,78 @@ describe("tree view", () => {
       view!.expandAll();
       expect(rows().length).toBeLessThan(100);
       expect(labels()[0]).toBe("folder 1");
+    });
+
+    it("scrolls a revealed row into view without taking focus", () => {
+      setupLarge(280);
+      view!.collapseAll();
+      const input = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+      input.focus();
+      view!.reveal("folder 30/f30-71.md");
+      // 30 folder rows and 70 files are above it; it is the last of the 10 rows in view.
+      expect(treeElement().scrollTop).toBe(28 * (100 + 1 - 10));
+      expect(row("f30-71.md").tabIndex).toBe(0);
+      expect(document.activeElement).toBe(input);
+
+      // A row already in view stays where it is.
+      const before = treeElement().scrollTop;
+      row("f30-65.md").click();
+      view!.reveal("folder 30/f30-65.md");
+      expect(treeElement().scrollTop).toBe(before);
+    });
+
+    it("keeps focus in the tree when it reveals a row far from the focused one", () => {
+      setupLarge(280);
+      row("folder 1").focus();
+      view!.reveal("folder 30/f30-71.md");
+      expect(document.activeElement).toBe(row("f30-71.md"));
+    });
+
+    it("scrolls to a file opened while filtering once the filter is cleared, and only then", () => {
+      setupLarge(280);
+      const input = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+      input.focus();
+      filter("f30-71");
+      view!.reveal("folder 30/f30-71.md");
+      expect(treeElement().scrollTop).toBe(0);
+      filter("");
+      expect(row("f30-71.md").tabIndex).toBe(0);
+      expect(treeElement().scrollTop).toBeGreaterThan(0);
+      expect(document.activeElement).toBe(input);
+
+      // With nothing opened, clearing a filter does not scroll.
+      scrollTo(0);
+      filter("f30-71");
+      filter("");
+      expect(treeElement().scrollTop).toBe(0);
+    });
+
+    it("scrolls to a file revealed while the panel was collapsed once the tree has a height", () => {
+      let resized = (): void => undefined;
+      vi.stubGlobal("ResizeObserver", class {
+        constructor(callback: () => void) {
+          resized = callback;
+        }
+        observe(): void {}
+        disconnect(): void {}
+      });
+      try {
+        setupLarge(0);
+        view!.reveal("folder 30/f30-71.md");
+        // A tree that is not displayed cannot keep a scroll position.
+        treeElement().scrollTop = 0;
+        Object.defineProperty(treeElement(), "clientHeight", { configurable: true, value: 280 });
+        resized();
+        expect(treeElement().scrollTop).toBeGreaterThan(0);
+        expect(row("f30-71.md").tabIndex).toBe(0);
+
+        // Only once: a later resize leaves the scroll position alone.
+        scrollTo(0);
+        resized();
+        expect(treeElement().scrollTop).toBe(0);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
 
     it("keeps the cursor when a drawn row takes focus", () => {

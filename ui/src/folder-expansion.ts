@@ -15,7 +15,8 @@ const savable = (path: string): boolean => path.length > 0 && path.length <= MAX
  * differ from it.
  *
  * Every folder starts collapsed. Expand all and Collapse all set the default and clear the
- * exceptions, so a folder that appears later follows the last such choice.
+ * exceptions, so a folder that appears later follows the last such choice. Opening a file reveals
+ * it: the folders that contain it are expanded.
  *
  * It belongs to one mapped folder, by `rootId`. `onChange` hands each change a person makes to the
  * caller, which saves `state` with the rest of the UI state, so the tree survives a Package switch
@@ -37,6 +38,18 @@ export class FolderExpansion {
   toggle(path: string): void {
     if (!this.exceptions.delete(path)) this.exceptions.add(path);
     this.onChange();
+  }
+
+  /** Expands every folder that contains the file `path`, as one change, or none if they all are. */
+  reveal(path: string): void {
+    let changed = false;
+    for (let end = path.indexOf("/"); end !== -1; end = path.indexOf("/", end + 1)) {
+      const folder = path.slice(0, end);
+      if (this.isExpanded(folder)) continue;
+      if (!this.exceptions.delete(folder)) this.exceptions.add(folder);
+      changed = true;
+    }
+    if (changed) this.onChange();
   }
 
   expandAll(): void {

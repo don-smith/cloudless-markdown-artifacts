@@ -379,7 +379,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
   }
 
   /**
-   * Opens the listed file `path`, at heading `fragment` if it has one, selecting it in the tree.
+   * Opens the listed file `path`, at heading `fragment` if it has one, revealing it in the tree.
    * Resolves once the reader's presentation is committed, then reports it. A heading of the
    * document already shown is revealed without reading it again. Tree selection, links followed
    * without the Shell, and targets from the Shell all come through here.
@@ -395,7 +395,7 @@ export function mount(context: PackageMountContext): PackageUnmount {
       return;
     }
     selected = path;
-    treeView.setSelected(path);
+    treeView.reveal(path);
     if (kind === "html") {
       await openStory(ticket, path, fragment, own);
       return;

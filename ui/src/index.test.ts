@@ -795,8 +795,6 @@ describe("addresses and links", () => {
     expect(main().querySelector("#ten")!.parentElement!.dataset.collapsed).toBe("false");
     expect(main().querySelector("#usage")!.parentElement!.dataset.collapsed).toBe("false");
     expect(shell.commits()).toEqual([{ target, label: "a10.md" }]);
-    // Last, because opening a folder moves focus into the tree.
-    row("guides")!.click();
     expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
 
     await unmount();
@@ -940,6 +938,145 @@ describe("addresses and links", () => {
     [...main().querySelectorAll("a")].find((anchor) => anchor.textContent === "below")!.click();
     expect(main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("false");
     await unmount();
+  });
+});
+
+describe("revealing the open document", () => {
+  const NESTED = [
+    { depth: 0, name: "guides", kind: "folder" },
+    { depth: 1, name: "advanced", kind: "folder" },
+    { depth: 2, name: "deep.md", kind: "markdown" },
+    { depth: 2, name: "story.html", kind: "html" },
+    { depth: 0, name: "reference", kind: "folder" },
+    { depth: 1, name: "api.md", kind: "markdown" },
+    { depth: 0, name: "README.md", kind: "markdown" },
+  ];
+  const COLLAPSED = ["guides", "reference", "README.md"];
+  const REVEALED = ["guides", "advanced", "deep.md", "story.html", "reference", "README.md"];
+  const nested = (overrides: Parameters<typeof fakeClient>[0] = {}) => {
+    let revision = 1;
+    let entries: readonly PackageValue[] = NESTED;
+    const client = fakeClient({
+      rootGet: () => ({ root: ROOT, pickerAvailable: false }),
+      snapshot: () => ({ revision, entries: [...entries], nextCursor: null, truncated: false, diagnostics: [] }),
+      files: { "README.md": "# Readme\n\n[Deep](guides/advanced/deep.md)\n", "guides/advanced/deep.md": "# Deep\n" },
+      changes: true,
+      ...overrides,
+    });
+    const refresh = async (added: PackageValue) => {
+      revision += 1;
+      entries = [...entries, added];
+      await client.emit(CHANGED, { revision, changedPaths: [], truncated: true });
+      await settle();
+    };
+    return { client, refresh };
+  };
+  const labels = (view: ReturnType<typeof setup>) => view.rows().map((row) => row.getAttribute("aria-label"));
+  const cursor = (view: ReturnType<typeof setup>) =>
+    view.rows().filter((row) => row.tabIndex === 0).map((row) => row.getAttribute("aria-label"));
+  const filter = (view: ReturnType<typeof setup>, text: string) => {
+    const input = view.panel().querySelector<HTMLInputElement>('input[type="search"]')!;
+    input.value = text;
+    input.dispatchEvent(new Event("input"));
+  };
+
+  it.each(["deep.md", "story.html"])("shows %s, opened from the filter, once the filter is cleared", async (name) => {
+    const memory = { state: null as UiState | null };
+    const view = setup(nested({ memory }).client);
+    await settle();
+    filter(view, name);
+    view.row(name)!.click();
+    await settle();
+    expect(labels(view)).toEqual(["guides", "advanced", name]);
+
+    filter(view, "");
+    expect(labels(view)).toEqual(REVEALED);
+    expect(cursor(view)).toEqual([name]);
+    expect(view.row(name)!.getAttribute("aria-selected")).toBe("true");
+    // Saved like any other change to the tree.
+    await view.unmount();
+    expect(memory.state?.folderTree).toEqual({
+      rootId: ROOT.rootId, expandedByDefault: false, exceptions: ["guides", "guides/advanced"],
+    });
+  });
+
+  it("puts the cursor back when nothing was opened while filtering", async () => {
+    const view = setup(nested().client);
+    await settle();
+    view.row("README.md")!.click();
+    await settle();
+    filter(view, "deep");
+    filter(view, "");
+    expect(labels(view)).toEqual(COLLAPSED);
+    expect(cursor(view)).toEqual(["README.md"]);
+    await view.unmount();
+  });
+
+  it("reveals the target of a relative link", async () => {
+    const view = setup(nested().client);
+    await settle();
+    view.row("README.md")!.click();
+    await settle();
+    [...view.main().querySelectorAll("a")].find((anchor) => anchor.textContent === "Deep")!.click();
+    await settle();
+    expect(labels(view)).toEqual(REVEALED);
+    expect(cursor(view)).toEqual(["deep.md"]);
+    await view.unmount();
+  });
+
+  it("reveals the target of a Shell link, but nothing for one that is not listed", async () => {
+    const shell = fakeLinks();
+    const view = setup(nested().client, { links: shell.links });
+    await settle();
+    await shell.navigate(file("guides/advanced/gone.md")).done;
+    expect(labels(view)).toEqual(COLLAPSED);
+    await shell.navigate(file("guides/advanced/deep.md")).done;
+    expect(labels(view)).toEqual(REVEALED);
+    await view.unmount();
+  });
+
+  it.each([
+    ["a collapsed", { expandedByDefault: false, exceptions: ["reference"] },
+      ["guides", "advanced", "deep.md", "story.html", "reference", "api.md", "README.md"]],
+    ["an expanded", { expandedByDefault: true, exceptions: ["guides", "reference"] }, REVEALED],
+  ])("keeps the remembered folders of %s tree when a Shell link opens the Package", async (_name, tree, shown) => {
+    const target = file("guides/advanced/deep.md");
+    const shell = fakeLinks(target);
+    const memory: { state: UiState | null } = { state: { folderTree: { rootId: ROOT.rootId, ...tree } } };
+    const view = setup(nested({ memory }).client, { links: shell.links });
+    await shell.navigate(target).done;
+    expect(labels(view)).toEqual(shown);
+    await view.unmount();
+
+    // A plain return to the Package shows the same folders.
+    const again = setup(nested({ memory }).client);
+    await settle();
+    expect(labels(again)).toEqual(shown);
+    await again.unmount();
+  });
+
+  it("leaves the open document's folder closed by hand, through a refresh and a plain return", async () => {
+    const memory = { state: null as UiState | null };
+    const { client, refresh } = nested({ memory });
+    const shell = fakeLinks();
+    const view = setup(client, { links: shell.links });
+    await settle();
+    await shell.navigate(file("guides/advanced/deep.md")).done;
+    view.row("guides")!.click();
+    expect(labels(view)).toEqual(COLLAPSED);
+
+    const reads = () => client.calls.filter(({ operation }) => operation === DOCUMENT_READ).length;
+    const before = reads();
+    await refresh({ depth: 0, name: "TODO.md", kind: "markdown" });
+    // The tree was listed again and the open document read again.
+    expect(reads()).toBe(before + 1);
+    expect(labels(view)).toEqual([...COLLAPSED, "TODO.md"]);
+    await view.unmount();
+
+    const again = setup(nested({ memory }).client);
+    await settle();
+    expect(labels(again)).toEqual(COLLAPSED);
+    await again.unmount();
   });
 });
 

@@ -14,7 +14,8 @@ import type { TreeNode } from "./source";
  * The caller's `FolderExpansion` says which folders are expanded, and hears of each toggle. While a
  * filter is active every matching folder is shown expanded, and toggles, Expand all and Collapse
  * all apply to the filtered view only, so clearing the filter brings back the earlier expansion
- * and cursor.
+ * and cursor. A file revealed meanwhile leaves the filtered view alone, and is shown, with the
+ * cursor on it, once the filter is cleared.
  *
  * Only the rows scrolled into view, and a margin around them, are drawn: a mapped folder can list
  * tens of thousands of entries. Two spacers stand in for the rows above and below, each row says
@@ -26,8 +27,13 @@ export type TreeView = Readonly<{
   /** The filter field and the tree. */
   element: HTMLElement;
   setTree(nodes: TreeNode[]): void;
-  /** Marks the open file. */
+  /** Marks the open file, leaving every folder as it is. */
   setSelected(path: string | undefined): void;
+  /**
+   * Marks the listed file `path` as open, expands the folders that contain it, and scrolls its row
+   * into view with the cursor on it. It never takes focus from outside the tree.
+   */
+  reveal(path: string): void;
   expandAll(): void;
   collapseAll(): void;
   /** Moves focus to the tree's current row. */
@@ -87,6 +93,8 @@ export function createTreeView(options: TreeViewOptions): TreeView {
   let filterCollapsed = new Set<string>();
   let cursorPath: string | undefined;
   let unfilteredCursorPath: string | undefined;
+  /** A file was revealed while a filter, or a tree without height, kept it from being scrolled to. */
+  let revealPending = false;
   let selectedPath: string | undefined;
   let items: VisibleTreeItem[] = [];
   /** Each visible item's index, by path. */
@@ -255,13 +263,28 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     return button;
   };
 
-  const focusCursor = (): void => {
-    if (cursorPath === undefined) return;
-    const index = indexOf(cursorPath);
-    scrollToIndex(index);
+  /** Draws the rows in view again if they are not the ones drawn. */
+  const drawIfMoved = (): void => {
     const [first, last] = windowRange();
     if (drawn === null || first !== drawn[0] || last !== drawn[1]) draw();
+  };
+
+  /** Scrolls the cursor's row into view and draws it, once `render` has given the tree its height. */
+  const scrollToCursor = (): void => {
+    scrollToIndex(indexOf(cursorPath));
+    drawIfMoved();
+  };
+
+  const focusCursor = (): void => {
+    if (cursorPath === undefined) return;
+    scrollToCursor();
     rowElement(cursorPath)?.focus({ preventScroll: true });
+  };
+
+  /** Scrolls to the revealed file, now or once the tree has a height. */
+  const showRevealed = (): void => {
+    revealPending = tree.clientHeight === 0;
+    scrollToCursor();
   };
 
   const toggle = (path: string): void => {
@@ -349,12 +372,6 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     }
   };
 
-  const onScroll = (): void => {
-    const [first, last] = windowRange();
-    if (drawn !== null && first === drawn[0] && last === drawn[1]) return;
-    draw();
-  };
-
   const onInput = (): void => {
     const wasFiltering = filtering();
     query = filter.value;
@@ -362,17 +379,19 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     if (!wasFiltering && filtering()) unfilteredCursorPath = cursorPath;
     if (wasFiltering && !filtering() && unfilteredCursorPath !== undefined) cursorPath = unfilteredCursorPath;
     render();
+    if (!filtering() && revealPending) showRevealed();
   };
 
   tree.addEventListener("keydown", onKeydown);
   tree.addEventListener("click", onClick);
   tree.addEventListener("focusin", onFocusin);
-  tree.addEventListener("scroll", onScroll, { passive: true });
+  tree.addEventListener("scroll", drawIfMoved, { passive: true });
   filter.addEventListener("input", onInput);
   // The viewport grows when the panel is resized or the tree is first shown.
   const resizes = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => {
     if (!rowHeightMeasured) measureRowHeight();
-    onScroll();
+    if (revealPending && !filtering() && tree.clientHeight > 0) showRevealed();
+    else drawIfMoved();
   });
   resizes?.observe(tree);
   render();
@@ -389,6 +408,23 @@ export function createTreeView(options: TreeViewOptions): TreeView {
       selectedPath = path;
       if (path !== undefined) cursorPath = path;
       render();
+    },
+    reveal(path) {
+      if (disposed) return;
+      selectedPath = path;
+      expansion.reveal(path);
+      if (filtering()) {
+        unfilteredCursorPath = path;
+        revealPending = true;
+        render();
+        return;
+      }
+      const hadFocus = tree.contains(activeElement());
+      cursorPath = path;
+      render();
+      showRevealed();
+      // The focused row may have been replaced before the revealed one was drawn.
+      if (hadFocus) rowElement(cursorPath)?.focus({ preventScroll: true });
     },
     expandAll() {
       if (disposed) return;
@@ -411,7 +447,7 @@ export function createTreeView(options: TreeViewOptions): TreeView {
       tree.removeEventListener("keydown", onKeydown);
       tree.removeEventListener("click", onClick);
       tree.removeEventListener("focusin", onFocusin);
-      tree.removeEventListener("scroll", onScroll);
+      tree.removeEventListener("scroll", drawIfMoved);
       resizes?.disconnect();
       filter.removeEventListener("input", onInput);
       element.remove();

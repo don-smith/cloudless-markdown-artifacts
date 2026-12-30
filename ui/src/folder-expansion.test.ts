@@ -66,6 +66,36 @@ describe("folder expansion", () => {
   });
 });
 
+describe("revealing a file", () => {
+  it("expands every folder that contains the file, and no other", () => {
+    const expansion = new FolderExpansion();
+    expansion.reveal("guides/advanced/deep.md");
+    expect(["guides", "guides/advanced"].map((path) => expansion.isExpanded(path))).toEqual([true, true]);
+    expect(["guides/other", "reference", "guides/advanced/deep.md"].map((path) => expansion.isExpanded(path)))
+      .toEqual([false, false, false]);
+  });
+
+  it("opens the closed folders of an expanded tree", () => {
+    const expansion = new FolderExpansion();
+    expansion.open("root-a");
+    expansion.expandAll();
+    for (const path of ["guides", "guides/advanced", "reference"]) expansion.toggle(path);
+    expansion.reveal("guides/advanced/deep.md");
+    expect(expansion.state(32_768)).toEqual({ rootId: "root-a", expandedByDefault: true, exceptions: ["reference"] });
+  });
+
+  it("reports one change, and none when nothing needed expanding", () => {
+    const onChange = vi.fn();
+    const expansion = new FolderExpansion(onChange);
+    expansion.reveal("README.md");
+    expect(onChange).not.toHaveBeenCalled();
+    expansion.reveal("guides/advanced/deep.md");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expansion.reveal("guides/advanced/deep.md");
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("remembered folder expansion", () => {
   const BUDGET = 32_768;
   const opened = (rootId = "root-a", onChange?: () => void) => {
