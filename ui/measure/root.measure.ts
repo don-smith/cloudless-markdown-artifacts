@@ -5,8 +5,9 @@
  *
  * It replays what `backend/tests/measure_root.rs` recorded in `MEASURE_OUT`: every
  * `tree.snapshot` page and the large Markdown files. It mounts the real UI over the SDK's fake
- * Package client, times the first tree and Expand all, and times the reader on each large file
- * with the real renderer, sanitizer and Shiki.
+ * Package client, times the first tree, Collapse all, Expand all and closing and opening one folder
+ * (the median of several rounds, each from a fully expanded tree), and times the reader on each
+ * large file with the real renderer, sanitizer and Shiki.
  *
  * happy-dom has no layout or paint, so these are approximations of the Shell's webview; the
  * manual check in the Shell is the final evidence.
@@ -33,6 +34,10 @@ const pages = JSON.parse(readFileSync(join(out, "snapshot.json"), "utf8")) as Pa
 const backend = JSON.parse(readFileSync(join(out, "backend.json"), "utf8")) as { documents: LargeDocument[] };
 const report: Record<string, unknown> = {};
 
+/** Rounds of tree actions; their medians are reported. */
+const ROUNDS = 7;
+
+const median = (values: readonly number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
 const round = (ms: number) => Math.round(ms * 10) / 10;
 
 async function until(condition: () => boolean, limitMs = 120_000): Promise<void> {
@@ -66,7 +71,7 @@ it("shows the first tree and expands it", async () => {
   const rows = () => root.querySelectorAll('[role="treeitem"]').length;
   const action = (name: string) =>
     [...root.querySelectorAll<HTMLButtonElement>(".cloudless-panel-side__actions button")]
-      .find((candidate) => candidate.textContent === name)!;
+      .find((candidate) => candidate.getAttribute("aria-label") === name)!;
 
   // The listing alone: every page through the fake client (which checks each reply against the
   // contract, as the Host does) and the tree built from the entries.
@@ -82,14 +87,30 @@ it("shows the first tree and expands it", async () => {
   const drawnRows = rows();
   expect(drawnRows).toBeGreaterThan(0);
 
-  const collapse = performance.now();
-  action("Collapse all").click();
-  const collapseAllMs = performance.now() - collapse;
-  const collapsedRows = rows();
-  const expand = performance.now();
+  const time = (run: () => void): number => {
+    const start = performance.now();
+    run();
+    return performance.now() - start;
+  };
+  /** The first folder, drawn again after each action. */
+  const folder = () => root.querySelector<HTMLElement>('[role="treeitem"][aria-expanded]')!;
+  const timings = { collapseAll: [] as number[], expandAll: [] as number[], close: [] as number[], open: [] as number[] };
+  let collapsedRows = 0;
+  // Start every round from a fully expanded tree, however the tree starts.
   action("Expand all").click();
-  const expandAllMs = performance.now() - expand;
-  expect(rows()).toBeGreaterThan(0);
+  for (let index = 0; index < ROUNDS; index += 1) {
+    timings.collapseAll.push(time(() => action("Collapse all").click()));
+    expect(folder().getAttribute("aria-expanded")).toBe("false");
+    collapsedRows = rows();
+    timings.expandAll.push(time(() => action("Expand all").click()));
+    expect(folder().getAttribute("aria-expanded")).toBe("true");
+    const opened = folder();
+    timings.close.push(time(() => opened.click()));
+    expect(folder().getAttribute("aria-expanded")).toBe("false");
+    const closed = folder();
+    timings.open.push(time(() => closed.click()));
+    expect(folder().getAttribute("aria-expanded")).toBe("true");
+  }
 
   report.tree = {
     entries,
@@ -97,9 +118,11 @@ it("shows the first tree and expands it", async () => {
     listingMs: round(listingMs),
     firstTreeMs: round(firstTreeMs),
     drawnRows,
-    collapseAllMs: round(collapseAllMs),
+    collapseAllMs: round(median(timings.collapseAll)),
     collapsedRows,
-    expandAllMs: round(expandAllMs),
+    expandAllMs: round(median(timings.expandAll)),
+    closeFolderMs: round(median(timings.close)),
+    openFolderMs: round(median(timings.open)),
   };
   await unmount();
   root.host.remove();

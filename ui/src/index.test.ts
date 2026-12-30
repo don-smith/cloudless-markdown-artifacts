@@ -182,7 +182,7 @@ describe("main view", () => {
 
   it("lists the folder once a typed path is mapped from the first-run prompt", async () => {
     const client = fakeClient();
-    const { root, unmount, rows } = setup(client);
+    const { root, unmount, rows, row } = setup(client);
     await settle();
 
     root.querySelector<HTMLInputElement>('input[name="path"]')!.value = "/home/someone/typed";
@@ -192,6 +192,8 @@ describe("main view", () => {
     expect(client.calls.find(({ operation }) => operation === ROOT_SET)?.payload).toEqual({ path: "/home/someone/typed" });
     expect(client.calls.at(-1)?.operation).toBe(SNAPSHOT);
     expect(root.querySelector('input[name="path"]')).toBeNull();
+    expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["guides", "README.md"]);
+    row("guides")!.click();
     expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["guides", "a2.md", "a10.md", "README.md"]);
 
     await unmount();
@@ -205,6 +207,7 @@ describe("main view", () => {
     expect(main().querySelector("h1")?.textContent).toBe("notes");
     expect(main().textContent).toContain("Select a file to read it.");
 
+    row("guides")!.click();
     row("a10.md")!.click();
     expect(main().querySelector("h1")?.textContent).toBe("a10.md");
     expect(main().querySelector(".document-path")?.textContent).toBe("guides/a10.md");
@@ -240,6 +243,7 @@ describe("main view", () => {
     const { root, unmount, main, row } = setup(client);
     document.body.append(root.host);
     await settle();
+    row("guides")!.click();
     row("a2.md")!.click();
     await settle();
 
@@ -277,6 +281,7 @@ describe("main view", () => {
 
     const first = setup(statefulClient());
     await settle();
+    first.row("guides")!.click();
     first.row("a2.md")!.click();
     await settle();
     first.main().querySelector<HTMLElement>("#notes")!.click();
@@ -286,6 +291,7 @@ describe("main view", () => {
 
     const second = setup(statefulClient());
     await settle();
+    second.row("guides")!.click();
     second.row("a2.md")!.click();
     await settle();
     expect(second.main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("true");
@@ -499,12 +505,14 @@ describe("addresses and links", () => {
     await done;
 
     expect(main().querySelector(".reader-title")?.textContent).toBe("a10.md");
-    expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
     expect(main().textContent).not.toContain("Select a file to read it.");
     expect(root.activeElement?.id).toBe("usage");
     expect(main().querySelector("#ten")!.parentElement!.dataset.collapsed).toBe("false");
     expect(main().querySelector("#usage")!.parentElement!.dataset.collapsed).toBe("false");
     expect(shell.commits()).toEqual([{ target, label: "a10.md" }]);
+    // Last, because opening a folder moves focus into the tree.
+    row("guides")!.click();
+    expect(row("a10.md")!.getAttribute("aria-selected")).toBe("true");
 
     await unmount();
     expect(shell.registered()).toBe(false);
@@ -549,6 +557,7 @@ describe("addresses and links", () => {
     await settle();
     expect(shell.commits()).toEqual([]);
 
+    row("guides")!.click();
     row("a2.md")!.click();
     await settle();
     expect(shell.commits()).toEqual([{ target: file("guides/a2.md"), label: "a2.md" }]);
@@ -588,6 +597,7 @@ describe("addresses and links", () => {
     const shell = fakeLinks();
     const { unmount, main, row } = setup(fakeClient(mapped()), { links: shell.links });
     await settle();
+    row("guides")!.click();
     row("a2.md")!.click();
     await settle();
 
@@ -603,6 +613,7 @@ describe("addresses and links", () => {
     const client = fakeClient(mapped());
     const { unmount, main, row } = setup(client, { links: shell.links });
     await settle();
+    row("guides")!.click();
     row("a2.md")!.click();
     await settle();
 
@@ -622,6 +633,7 @@ describe("addresses and links", () => {
     const shell = fakeLinks();
     const { unmount, main, row } = setup(fakeClient(mapped()), { links: shell.links });
     await settle();
+    row("guides")!.click();
     row("a10.md")!.click();
     await settle();
 
@@ -635,6 +647,7 @@ describe("addresses and links", () => {
   it("navigates internally and offers no copy links when mounted without links", async () => {
     const { unmount, main, row } = setup(fakeClient(mapped()));
     await settle();
+    row("guides")!.click();
     row("a2.md")!.click();
     await settle();
     expect(main().querySelector(`.${INLINE_COPY_LINK_CLASS}`)).toBeNull();
@@ -686,11 +699,12 @@ describe("live refresh", () => {
 
   it("lists the tree again in place, keeping expansion, cursor and filter", async () => {
     const fake = live();
-    const { root, unmount, panel, rows, row } = setup(fake.client);
+    const { root, unmount, panel, rows, row, action } = setup(fake.client);
     document.body.append(root.host);
     await settle();
 
-    // Collapse "guides", and put the cursor on README.md.
+    // Collapse "guides" in an expanded tree, and put the cursor on README.md.
+    action("Expand all").click();
     row("guides")!.click();
     expect(row("a2.md")).toBeUndefined();
     row("README.md")!.focus();
@@ -735,11 +749,36 @@ describe("live refresh", () => {
     root.host.remove();
   });
 
+  it.each([
+    ["Collapse all", "Expand all", "false", ["added", "guides", "README.md"]],
+    ["Expand all", "Collapse all", "true", ["added", "new.md", "guides", "a2.md", "a10.md", "README.md"]],
+  ])("after %s, a folder that appears later follows it", async (choice, opposite, expanded, shown) => {
+    const fake = live();
+    const { unmount, rows, row, action } = setup(fake.client);
+    await settle();
+    // The last choice for all folders decides, not the state the tree starts in.
+    action(opposite).click();
+    action(choice).click();
+
+    fake.list(2, [
+      { depth: 0, name: "added", kind: "folder" },
+      { depth: 1, name: "new.md", kind: "markdown" },
+      ...ENTRIES,
+    ]);
+    await fake.client.emit(CHANGED, { revision: 2, changedPaths: ["added/new.md"], truncated: false });
+    await settle();
+
+    expect(row("added")!.getAttribute("aria-expanded")).toBe(expanded);
+    expect(rows().map((candidate) => candidate.getAttribute("aria-label"))).toEqual(shown);
+    await unmount();
+  });
+
   it("reads the open document again in place, keeping scroll and collapsed sections, without navigating", async () => {
     const fake = live();
     const shell = fakeLinks();
     const { unmount, main, row } = setup(fake.client, { links: shell.links });
     await settle();
+    row("guides")!.click();
     row("a2.md")!.click();
     await settle();
     expect(main().querySelector("article h1")?.textContent).toBe("Two");
@@ -783,6 +822,7 @@ describe("live refresh", () => {
     const shell = fakeLinks();
     const { unmount, main, row } = setup(fake.client, { links: shell.links });
     await settle();
+    row("guides")!.click();
     row("a2.md")!.click();
     await settle();
 
@@ -864,6 +904,7 @@ describe("HTML stories", () => {
     const { root, unmount, main, row } = setup(client);
     document.body.append(root.host);
     await settle();
+    row("guides")!.click();
     row("Story.html")!.click();
     await settle();
 

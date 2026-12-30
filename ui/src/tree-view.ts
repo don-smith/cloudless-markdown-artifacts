@@ -1,3 +1,4 @@
+import { FolderExpansion } from "./folder-expansion";
 import { filterTree } from "./reader/filter-tree";
 import { initialExpandedPaths, visibleItems, type VisibleTreeItem } from "./reader/visible-items";
 import type { TreeNode } from "./source";
@@ -10,9 +11,10 @@ import type { TreeNode } from "./source";
  * folder or moves into it, Left collapses it or moves to its parent, Enter and Space open a file
  * or toggle a folder.
  *
- * Folders start expanded; collapsed folders are remembered for the mount. While a filter is
- * active every matching folder is shown expanded, and toggles apply to the filtered view only, so
- * clearing the filter brings back the earlier expansion and cursor.
+ * Folders start collapsed, and `FolderExpansion` keeps which are expanded for the mount. While a
+ * filter is active every matching folder is shown expanded, and toggles, Expand all and Collapse
+ * all apply to the filtered view only, so clearing the filter brings back the earlier expansion
+ * and cursor.
  *
  * Only the rows scrolled into view, and a margin around them, are drawn: a mapped folder can list
  * tens of thousands of entries. Two spacers stand in for the rows above and below, each row says
@@ -78,8 +80,8 @@ export function createTreeView(options: TreeViewOptions): TreeView {
 
   let source: TreeNode[] = [];
   let query = "";
-  /** Folders collapsed in the unfiltered tree, kept for the mount. */
-  const collapsed = new Set<string>();
+  /** The unfiltered tree's folders, kept for the mount. */
+  const expansion = new FolderExpansion();
   /** Folders collapsed while the current filter is active; reset whenever the query changes. */
   let filterCollapsed = new Set<string>();
   let cursorPath: string | undefined;
@@ -99,11 +101,8 @@ export function createTreeView(options: TreeViewOptions): TreeView {
   let drawn: readonly [number, number] | null = null;
 
   const filtering = (): boolean => query.trim() !== "";
-  const collapsedNow = (): Set<string> => (filtering() ? filterCollapsed : collapsed);
-  const expandedNow = (): Set<string> => {
-    const hidden = collapsedNow();
-    return new Set([...initialExpandedPaths(shown)].filter((path) => !hidden.has(path)));
-  };
+  const isExpanded = (path: string): boolean => (filtering() ? !filterCollapsed.has(path) : expansion.isExpanded(path));
+  const expandedNow = (): Set<string> => new Set([...initialExpandedPaths(shown)].filter(isExpanded));
   const indexOf = (path: string | undefined): number => (path === undefined ? -1 : (indexes.get(path) ?? -1));
   const find = (path: string | undefined): VisibleTreeItem | undefined => items[indexOf(path)];
 
@@ -265,9 +264,8 @@ export function createTreeView(options: TreeViewOptions): TreeView {
   };
 
   const toggle = (path: string): void => {
-    const set = collapsedNow();
-    if (set.has(path)) set.delete(path);
-    else set.add(path);
+    if (!filtering()) expansion.toggle(path);
+    else if (!filterCollapsed.delete(path)) filterCollapsed.add(path);
   };
 
   const moveTo = (path: string | undefined): void => {
@@ -393,13 +391,14 @@ export function createTreeView(options: TreeViewOptions): TreeView {
     },
     expandAll() {
       if (disposed) return;
-      collapsedNow().clear();
+      if (filtering()) filterCollapsed.clear();
+      else expansion.expandAll();
       render();
     },
     collapseAll() {
       if (disposed) return;
-      const set = collapsedNow();
-      for (const path of initialExpandedPaths(shown)) set.add(path);
+      if (filtering()) filterCollapsed = initialExpandedPaths(shown);
+      else expansion.collapseAll();
       render();
     },
     focus() {

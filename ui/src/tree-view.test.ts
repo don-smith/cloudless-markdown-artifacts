@@ -30,6 +30,12 @@ function setup(onSelect = vi.fn()) {
   return { view, onSelect };
 }
 
+function setupExpanded(onSelect = vi.fn()) {
+  const result = setup(onSelect);
+  result.view.expandAll();
+  return result;
+}
+
 const rows = () => [...document.querySelectorAll<HTMLElement>('[role="treeitem"]')];
 const labels = () => rows().map((row) => row.getAttribute("aria-label"));
 const row = (name: string) => rows().find((candidate) => candidate.getAttribute("aria-label") === name)!;
@@ -42,8 +48,22 @@ const filter = (text: string) => {
 };
 
 describe("tree view", () => {
-  it("uses ARIA tree semantics with a roving tabindex, starting expanded", () => {
+  it("starts with every folder collapsed", () => {
     setup();
+
+    expect(labels()).toEqual(["Guides", "Reference", "notes.txt"]);
+    expect(row("Guides").getAttribute("aria-expanded")).toBe("false");
+    expect(row("Reference").getAttribute("aria-expanded")).toBe("false");
+    expect(rows().filter((candidate) => candidate.tabIndex === 0)).toEqual([row("Guides")]);
+
+    // Opening a folder shows the folders in it collapsed.
+    row("Guides").click();
+    expect(labels()).toEqual(["Guides", "Advanced", "Welcome.md", "Reference", "notes.txt"]);
+    expect(row("Advanced").getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("uses ARIA tree semantics with a roving tabindex", () => {
+    setupExpanded();
 
     const treeElement = document.querySelector('[role="tree"]')!;
     expect(treeElement.getAttribute("aria-label")).toBe("Files");
@@ -60,7 +80,7 @@ describe("tree view", () => {
   });
 
   it("follows MD Here's DocumentTree keys", () => {
-    const { onSelect } = setup();
+    const { onSelect } = setupExpanded();
 
     key(row("Guides"), "ArrowLeft");
     expect(row("Guides").getAttribute("aria-expanded")).toBe("false");
@@ -101,7 +121,7 @@ describe("tree view", () => {
   });
 
   it("opens files and toggles folders on click", () => {
-    const { onSelect } = setup();
+    const { onSelect } = setupExpanded();
 
     row("Welcome.md").click();
     expect(onSelect).toHaveBeenCalledWith("Guides/Welcome.md");
@@ -113,7 +133,7 @@ describe("tree view", () => {
   });
 
   it("marks the selected file", () => {
-    setup();
+    setupExpanded();
     view!.setSelected("Reference/API.md");
 
     expect(row("API.md").getAttribute("aria-selected")).toBe("true");
@@ -123,7 +143,7 @@ describe("tree view", () => {
   });
 
   it("filters by name or path, expanding matches, and restores expansion and cursor when cleared", () => {
-    setup();
+    setupExpanded();
     key(row("Guides"), "ArrowLeft");
     view!.setSelected("Reference/API.md");
     expect(labels()).toEqual(["Guides", "Reference", "API.md", "notes.txt"]);
@@ -147,7 +167,7 @@ describe("tree view", () => {
   });
 
   it("toggles inside a filter apply to the filtered view only", () => {
-    setup();
+    setupExpanded();
     filter(".md");
     row("Guides").click();
     expect(labels()).toEqual(["Guides", "Reference", "API.md"]);
@@ -157,8 +177,39 @@ describe("tree view", () => {
     expect(labels()).toContain("Deep Dive.md");
   });
 
-  it("collapses and expands every folder", () => {
+  it("filtering a collapsed tree shows every match, and changes nothing once cleared", () => {
     setup();
+    row("Reference").click();
+    const before = ["Guides", "Reference", "API.md", "notes.txt"];
+    expect(labels()).toEqual(before);
+
+    filter(".md");
+    const matches = ["Guides", "Advanced", "Deep Dive.md", "Welcome.md", "Reference", "API.md"];
+    expect(labels()).toEqual(matches);
+    // One folder closed and opened again, another left closed.
+    row("Guides").click();
+    row("Guides").click();
+    row("Reference").click();
+    expect(labels()).toEqual(matches.slice(0, -1));
+    filter("");
+    expect(labels()).toEqual(before);
+
+    // Expand all and Collapse all stay inside the filter too.
+    filter(".md");
+    view!.collapseAll();
+    expect(labels()).toEqual(["Guides", "Reference"]);
+    filter("");
+    expect(labels()).toEqual(before);
+    filter(".md");
+    view!.collapseAll();
+    view!.expandAll();
+    expect(labels()).toEqual(matches);
+    filter("");
+    expect(labels()).toEqual(before);
+  });
+
+  it("collapses and expands every folder", () => {
+    setupExpanded();
     view!.setSelected("Guides/Advanced/Deep Dive.md");
 
     view!.collapseAll();
@@ -182,7 +233,7 @@ describe("tree view", () => {
 
   it("renders without a refused style", async () => {
     const csp = emulateStyleCsp([document.body]);
-    setup();
+    setupExpanded();
     key(row("Guides"), "ArrowLeft");
     filter("api");
     filter("");
@@ -193,7 +244,7 @@ describe("tree view", () => {
   });
 
   it("gives each row its position among its siblings", () => {
-    setup();
+    setupExpanded();
 
     expect(row("Guides").getAttribute("aria-posinset")).toBe("1");
     expect(row("Guides").getAttribute("aria-setsize")).toBe("3");
@@ -228,6 +279,7 @@ describe("tree view", () => {
         Object.defineProperty(treeElement(), "clientHeight", { configurable: true, value: viewport });
       }
       view.setTree(large);
+      view.expandAll();
       return view;
     }
 
