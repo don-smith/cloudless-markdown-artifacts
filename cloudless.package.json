@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "identity": "team.cloudless.markdown-artifacts",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "presentation": {
     "displayName": "Markdown Artifacts",
     "description": "Read a local folder and optionally sync it with your other devices."
