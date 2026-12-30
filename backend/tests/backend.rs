@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use cloudless_generated_package_backend::{
-    ASSET_READ, CHANGED, DOCUMENT_READ, MAX_LAYOUT_PANELS, MAX_REMEMBERED_DOCUMENTS, ROOT_CLEAR,
-    ROOT_GET, ROOT_NOT_SET, TREE_SNAPSHOT, UI_STATE_GET, UI_STATE_PUT, UI_STATE_TOO_LARGE, router,
+    ASSET_READ, CHANGED, DOCUMENT_READ, MAX_FOLDER_EXCEPTIONS, MAX_LAYOUT_PANELS,
+    MAX_REMEMBERED_DOCUMENTS, ROOT_CLEAR, ROOT_GET, ROOT_NOT_SET, TREE_SNAPSHOT, UI_STATE_GET,
+    UI_STATE_PUT, UI_STATE_TOO_LARGE, router,
 };
 use cloudless_package_sdk::testing::{Harness, HarnessBuilder, assert_router_matches_contract};
 
@@ -115,7 +116,13 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
     let state = serde_json::json!({
         "layout": { "files": { "width": 300, "collapsed": true } },
         "collapsedHeadings": { "notes/a.md": ["intro", "usage-2"], "b.md": [] },
-        "frontMatterOpen": false
+        "frontMatterOpen": false,
+        "folderTree": {
+            "rootId": "0123456789abcdef0123456789abcdef",
+            "expandedByDefault": true,
+            // Ordered by last change, so the order must survive.
+            "exceptions": ["notes/zeta", "notes", "archive"]
+        }
     });
     let stored = first
         .request(UI_STATE_PUT, serde_json::json!({ "state": state }))
@@ -125,14 +132,19 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
     let remembered = first.request(UI_STATE_GET, empty()).await.unwrap();
     assert_eq!(remembered["state"], state);
 
-    let unknown_field = first
-        .request(
-            UI_STATE_PUT,
-            serde_json::json!({ "state": { "layout": {}, "other": 1 } }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(unknown_field.code(), "package.invalid_payload");
+    for invalid in [
+        serde_json::json!({ "layout": {}, "other": 1 }),
+        serde_json::json!({ "folderTree": {
+            "rootId": "r", "expandedByDefault": false, "exceptions": [], "other": 1
+        } }),
+        serde_json::json!({ "folderTree": { "rootId": "r", "exceptions": [] } }),
+    ] {
+        let refused = first
+            .request(UI_STATE_PUT, serde_json::json!({ "state": invalid }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), "package.invalid_payload");
+    }
 
     let too_many_panels: serde_json::Map<String, serde_json::Value> = (0..=MAX_LAYOUT_PANELS)
         .map(|index| {
@@ -146,7 +158,14 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
         ..=MAX_REMEMBERED_DOCUMENTS)
         .map(|index| (format!("doc-{index}.md"), serde_json::json!(["a"])))
         .collect();
+    let folder_tree = |count: usize| {
+        let exceptions: Vec<_> = (0..count).map(|index| format!("folder-{index}")).collect();
+        serde_json::json!({ "folderTree": {
+            "rootId": "r", "expandedByDefault": false, "exceptions": exceptions
+        } })
+    };
     for oversized in [
+        folder_tree(MAX_FOLDER_EXCEPTIONS + 1),
         serde_json::json!({ "layout": too_many_panels }),
         serde_json::json!({ "collapsedHeadings": too_many_documents }),
     ] {
@@ -156,9 +175,25 @@ async fn ui_state_is_remembered_in_memory_and_never_persisted() {
             .unwrap_err();
         assert_eq!(refused.code(), UI_STATE_TOO_LARGE);
         assert!(!refused.retryable());
+        assert_eq!(
+            refused.details(),
+            &serde_json::json!({
+                "panels": MAX_LAYOUT_PANELS,
+                "documents": MAX_REMEMBERED_DOCUMENTS,
+                "folders": MAX_FOLDER_EXCEPTIONS,
+            })
+        );
     }
     let unchanged = first.request(UI_STATE_GET, empty()).await.unwrap();
     assert_eq!(unchanged["state"], state);
+
+    let largest = folder_tree(MAX_FOLDER_EXCEPTIONS);
+    first
+        .request(UI_STATE_PUT, serde_json::json!({ "state": largest }))
+        .await
+        .unwrap();
+    let remembered = first.request(UI_STATE_GET, empty()).await.unwrap();
+    assert_eq!(remembered["state"], largest);
     first.shutdown().await.unwrap();
 
     // A new process generation starts from the UI's defaults: nothing was written to disk.

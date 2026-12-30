@@ -84,6 +84,33 @@
         },
         "frontMatterOpen": {
           "type": "boolean"
+        },
+        "folderTree": {
+          "$ref": "#/$defs/folderTree"
+        }
+      }
+    },
+    "folderTree": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rootId",
+        "expandedByDefault",
+        "exceptions"
+      ],
+      "properties": {
+        "rootId": {
+          "$ref": "#/$defs/rootId"
+        },
+        "expandedByDefault": {
+          "type": "boolean"
+        },
+        "exceptions": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "$ref": "#/$defs/relativePath"
+          }
         }
       }
     },

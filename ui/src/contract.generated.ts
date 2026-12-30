@@ -9,6 +9,12 @@ export type EntryKind = "folder" | "markdown" | "html" | "text" | "image";
 
 export type FolderPath = string;
 
+export type FolderTree = {
+  readonly "exceptions": readonly RelativePath[];
+  readonly "expandedByDefault": boolean;
+  readonly "rootId": RootId;
+};
+
 export type HeadingId = string;
 
 export type PanelLayout = {
@@ -66,6 +72,7 @@ export type UiState = {
   readonly "collapsedHeadings"?: {
     readonly [key: string]: readonly HeadingId[];
   };
+  readonly "folderTree"?: FolderTree;
   readonly "frontMatterOpen"?: boolean;
   readonly "layout"?: PanelLayout;
 };

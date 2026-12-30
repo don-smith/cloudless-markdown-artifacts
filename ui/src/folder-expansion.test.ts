@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { rememberedStateBytes } from "@cloudless/package-ui-sdk";
+import { describe, expect, it, vi } from "vitest";
 
-import { FolderExpansion } from "./folder-expansion";
+import { FolderExpansion, MAX_FOLDER_EXCEPTIONS } from "./folder-expansion";
 
 describe("folder expansion", () => {
   it("starts with every folder collapsed", () => {
@@ -62,5 +63,107 @@ describe("folder expansion", () => {
     expansion.collapseAll();
     expansion.toggle("guides");
     expect(expansion.isExpanded("added")).toBe(false);
+  });
+});
+
+describe("remembered folder expansion", () => {
+  const BUDGET = 32_768;
+  const opened = (rootId = "root-a", onChange?: () => void) => {
+    const expansion = new FolderExpansion(onChange);
+    expansion.open(rootId);
+    return expansion;
+  };
+
+  it("reports each change a person makes, but not restoring or opening a folder", () => {
+    const onChange = vi.fn();
+    const expansion = new FolderExpansion(onChange);
+    expansion.restore({ rootId: "root-a", expandedByDefault: true, exceptions: ["guides"] });
+    expansion.open("root-a");
+    expansion.open("root-b");
+    expect(onChange).not.toHaveBeenCalled();
+
+    expansion.toggle("guides");
+    expansion.expandAll();
+    expansion.collapseAll();
+    expect(onChange).toHaveBeenCalledTimes(3);
+  });
+
+  it("saves the default and its exceptions, and nothing for a tree that is all collapsed", () => {
+    const expansion = opened();
+    expect(expansion.state(BUDGET)).toBeUndefined();
+
+    expansion.toggle("guides");
+    expect(expansion.state(BUDGET)).toEqual({ rootId: "root-a", expandedByDefault: false, exceptions: ["guides"] });
+    expansion.toggle("guides");
+    expect(expansion.state(BUDGET)).toBeUndefined();
+
+    expansion.expandAll();
+    expect(expansion.state(BUDGET)).toEqual({ rootId: "root-a", expandedByDefault: true, exceptions: [] });
+  });
+
+  it.each([false, true])("restores what it saved for the same folder, with expandedByDefault %s", (expandedByDefault) => {
+    const first = opened();
+    if (expandedByDefault) first.expandAll();
+    first.toggle("guides");
+    first.toggle("reference");
+    const saved = first.state(BUDGET);
+
+    const second = new FolderExpansion();
+    second.restore(saved);
+    // Kept until the mapped folder is known, so a save made before then does not lose it.
+    expect(second.state(BUDGET)).toEqual(saved);
+    second.open("root-a");
+    expect(second.isExpanded("guides")).toBe(!expandedByDefault);
+    expect(second.isExpanded("other")).toBe(expandedByDefault);
+    expect(second.state(BUDGET)).toEqual(saved);
+  });
+
+  it("starts collapsed for another folder, and keeps the tree when the same one opens again", () => {
+    const expansion = new FolderExpansion();
+    expansion.restore({ rootId: "root-a", expandedByDefault: true, exceptions: ["guides"] });
+    expansion.open("root-b");
+    expect(expansion.isExpanded("guides")).toBe(false);
+    expect(expansion.isExpanded("other")).toBe(false);
+    expect(expansion.state(BUDGET)).toBeUndefined();
+
+    expansion.toggle("guides");
+    expansion.open("root-b");
+    expect(expansion.isExpanded("guides")).toBe(true);
+    expansion.open("root-c");
+    expect(expansion.isExpanded("guides")).toBe(false);
+  });
+
+  it("saves the 512 most recently changed exceptions, and keeps the others on screen", () => {
+    const expansion = opened();
+    for (let index = 0; index < MAX_FOLDER_EXCEPTIONS + 2; index += 1) expansion.toggle(`f${index}`);
+    // Changed again, so it is the most recent.
+    expansion.toggle("f0");
+    expansion.toggle("f0");
+
+    const { exceptions } = expansion.state(BUDGET)!;
+    expect(exceptions).toHaveLength(MAX_FOLDER_EXCEPTIONS);
+    expect(exceptions[0]).toBe("f3");
+    expect(exceptions.at(-1)).toBe("f0");
+    expect(expansion.isExpanded("f1")).toBe(true);
+    expect(expansion.isExpanded("f2")).toBe(true);
+  });
+
+  it("fills the byte budget exactly, in UTF-8, dropping the least recently changed first", () => {
+    const expansion = opened();
+    for (const path of ["oldest", 'quoted "ü"', "日本/語", "newest"]) expansion.toggle(path);
+    const all = expansion.state(BUDGET)!;
+    const bytes = rememberedStateBytes(all);
+
+    expect(expansion.state(bytes)).toEqual(all);
+    expect(expansion.state(bytes - 1)!.exceptions).toEqual(['quoted "ü"', "日本/語", "newest"]);
+    expect(expansion.isExpanded("oldest")).toBe(true);
+  });
+
+  it("leaves out paths the contract refuses", () => {
+    const expansion = opened();
+    for (const path of ["", "/absolute", "x".repeat(4097)]) expansion.toggle(path);
+    expect(expansion.state(BUDGET)).toBeUndefined();
+    expansion.toggle("x".repeat(4096));
+    expect(expansion.state(BUDGET)!.exceptions).toEqual(["x".repeat(4096)]);
   });
 });

@@ -48,8 +48,14 @@ type RootGetHandler = (payload: PackageValue, signal?: AbortSignal) =>
 function fakeClient(overrides: {
   rootGet?: RootGetHandler;
   snapshot?: () => PackageValue;
+  /** The id a folder mapped from the prompt gets. */
+  mappedId?: string;
   remembered?: UiState | null;
   saved?: UiState[];
+  /** Holds the remembered state between mounts, as the Backend's memory does. */
+  memory?: { state: UiState | null };
+  /** Delays the answer to `ui_state.get`. */
+  loading?: () => Promise<void>;
   read?: (path: string, signal?: AbortSignal) => Promise<void> | void;
   files?: Record<string, string>;
   /** Offer the `changed` subscription. */
@@ -62,7 +68,7 @@ function fakeClient(overrides: {
     requests: {
       [ROOT_GET]: overrides.rootGet ?? (() => ({ root: null, pickerAvailable: false })),
       [ROOT_SET]: (payload: PackageValue) => ({
-        root: { rootId: ROOT.rootId, path: (payload as { path: string }).path },
+        root: { rootId: overrides.mappedId ?? ROOT.rootId, path: (payload as { path: string }).path },
       }),
       [SNAPSHOT]: overrides.snapshot
         ?? (() => ({ revision: 1, entries: ENTRIES, nextCursor: null, truncated: false, diagnostics: [] })),
@@ -79,9 +85,14 @@ function fakeClient(overrides: {
         return { view, url: `cloudless-content://localhost/${view}/${path.slice(path.lastIndexOf("/") + 1)}` };
       },
       [STORY_CLOSE]: () => ({}),
-      [UI_STATE_GET]: () => ({ state: overrides.remembered ?? null }),
+      [UI_STATE_GET]: async () => {
+        await overrides.loading?.();
+        return { state: overrides.memory?.state ?? overrides.remembered ?? null };
+      },
       [UI_STATE_PUT]: (payload: PackageValue) => {
-        overrides.saved?.push((payload as Requests[typeof UI_STATE_PUT]["request"]).state);
+        const { state } = payload as Requests[typeof UI_STATE_PUT]["request"];
+        overrides.saved?.push(state);
+        if (overrides.memory !== undefined) overrides.memory.state = state;
         return {};
       },
     },
@@ -287,11 +298,13 @@ describe("main view", () => {
     first.main().querySelector<HTMLElement>("#notes")!.click();
     expect(first.main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("true");
     await first.unmount();
-    expect(stored).toEqual({ collapsedHeadings: { "guides/a2.md": ["notes"] } });
+    expect(stored).toEqual({
+      collapsedHeadings: { "guides/a2.md": ["notes"] },
+      folderTree: { rootId: ROOT.rootId, expandedByDefault: false, exceptions: ["guides"] },
+    });
 
     const second = setup(statefulClient());
     await settle();
-    second.row("guides")!.click();
     second.row("a2.md")!.click();
     await settle();
     expect(second.main().querySelector("#notes")!.parentElement!.dataset.collapsed).toBe("true");
@@ -446,6 +459,278 @@ describe("main view", () => {
     expect(observed?.aborted).toBe(true);
     expect(root.childElementCount).toBe(0);
     expect(root.adoptedStyleSheets).toHaveLength(sheetsBefore);
+  });
+});
+
+describe("remembering the Files tree", () => {
+  const NESTED = [
+    { depth: 0, name: "guides", kind: "folder" },
+    { depth: 1, name: "advanced", kind: "folder" },
+    { depth: 2, name: "deep.md", kind: "markdown" },
+    { depth: 0, name: "reference", kind: "folder" },
+    { depth: 1, name: "api.md", kind: "markdown" },
+    { depth: 0, name: "README.md", kind: "markdown" },
+  ];
+  const listing = (entries: readonly PackageValue[]) => () => ({
+    revision: 1, entries: [...entries], nextCursor: null, truncated: false, diagnostics: [],
+  });
+  const mapped = (rootId = ROOT.rootId) => ({
+    rootGet: () => ({ root: { ...ROOT, rootId }, pickerAvailable: false }),
+    snapshot: listing(NESTED),
+  });
+  const labels = (view: ReturnType<typeof setup>) => view.rows().map((row) => row.getAttribute("aria-label"));
+  const collapsePanel = (view: ReturnType<typeof setup>) =>
+    view.panel().querySelector<HTMLButtonElement>(".cloudless-panel-chevron")!.click();
+  /** A `ui_state.get` that answers only once released. */
+  function gate() {
+    let release!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { release, loading: () => opened };
+  }
+
+  it.each([
+    ["Collapse all", ["guides", "advanced", "reference", "README.md"]],
+    ["Expand all", ["guides", "reference", "api.md", "README.md"]],
+  ])("shows the same folders after a remount, from %s", async (choice, shown) => {
+    const memory = { state: null as UiState | null };
+    const first = setup(fakeClient({ ...mapped(), memory }));
+    await settle();
+    expect(labels(first)).toEqual(["guides", "reference", "README.md"]);
+    first.action(choice).click();
+    first.row("guides")!.click();
+    expect(labels(first)).toEqual(shown);
+    await first.unmount();
+
+    const second = setup(fakeClient({ ...mapped(), memory }));
+    await settle();
+    expect(labels(second)).toEqual(shown);
+    // Back to a fresh tree: there is nothing left to remember.
+    second.action("Collapse all").click();
+    await second.unmount();
+    expect(memory.state).toEqual({});
+  });
+
+  it("does not remember folders toggled while filtering", async () => {
+    const memory = { state: null as UiState | null };
+    const { unmount, panel, row, action } = setup(fakeClient({ ...mapped(), memory }));
+    await settle();
+    const filter = panel().querySelector<HTMLInputElement>('input[type="search"]')!;
+    filter.value = "deep";
+    filter.dispatchEvent(new Event("input"));
+    row("guides")!.click();
+    action("Collapse all").click();
+    action("Expand all").click();
+    await unmount();
+    expect(memory.state).toBeNull();
+  });
+
+  it("starts collapsed when a different folder is mapped between mounts", async () => {
+    const memory: { state: UiState | null } = {
+      state: { folderTree: { rootId: "another", expandedByDefault: true, exceptions: ["reference"] } },
+    };
+    const view = setup(fakeClient({ ...mapped(), memory }));
+    await settle();
+    expect(labels(view)).toEqual(["guides", "reference", "README.md"]);
+    view.row("reference")!.click();
+    await view.unmount();
+    expect(memory.state).toEqual({ folderTree: { rootId: ROOT.rootId, expandedByDefault: false, exceptions: ["reference"] } });
+  });
+
+  it("starts collapsed when a different folder is mapped in the same mount", async () => {
+    const memory = { state: null as UiState | null };
+    let forgotten = false;
+    const client = fakeClient({
+      memory,
+      mappedId: "another",
+      changes: true,
+      rootGet: () => ({ root: forgotten ? null : ROOT, pickerAvailable: false }),
+      snapshot: () => {
+        if (forgotten) throw createPackageRequestError({ packageError: { code: "markdown-artifacts.root_not_set", retryable: false } });
+        return listing(NESTED)();
+      },
+    });
+    const view = setup(client);
+    await settle();
+    view.action("Expand all").click();
+    expect(view.row("deep.md")).toBeDefined();
+
+    forgotten = true;
+    await client.emit(CHANGED, { revision: 2, changedPaths: [], truncated: false });
+    await settle();
+    expect(view.main().querySelector("h1")?.textContent).toBe("Choose a folder to read");
+    forgotten = false;
+    view.root.querySelector<HTMLInputElement>('input[name="path"]')!.value = "/home/someone/other";
+    view.root.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await settle();
+    expect(labels(view)).toEqual(["guides", "reference", "README.md"]);
+
+    view.row("guides")!.click();
+    await view.unmount();
+    expect(memory.state).toEqual({ folderTree: { rootId: "another", expandedByDefault: false, exceptions: ["guides"] } });
+  });
+
+  it("draws the first tree, and opens a waiting link, only once the remembered state has loaded", async () => {
+    const { release, loading } = gate();
+    const target: LinkTarget = { segments: ["files", "README.md"] };
+    const shell = fakeLinks(target);
+    const client = fakeClient({
+      ...mapped(),
+      loading,
+      remembered: { folderTree: { rootId: ROOT.rootId, expandedByDefault: true, exceptions: [] } },
+    });
+    const view = setup(client, { links: shell.links });
+    const { done } = shell.navigate(target);
+    await settle();
+    expect(client.calls.some(({ operation }) => operation === SNAPSHOT)).toBe(true);
+    expect(labels(view)).toEqual([]);
+    expect(shell.commits()).toEqual([]);
+
+    release();
+    await done;
+    expect(labels(view)).toEqual(["guides", "advanced", "deep.md", "reference", "api.md", "README.md"]);
+    expect(shell.commits()).toEqual([{ target, label: "README.md" }]);
+    await view.unmount();
+  });
+
+  it("holds a change made before the remembered state has loaded, then saves it with the rest", async () => {
+    vi.useFakeTimers();
+    try {
+      const { release, loading } = gate();
+      const before: UiState = {
+        layout: { files: { width: 300, collapsed: false } },
+        collapsedHeadings: { "README.md": ["readme"] },
+        frontMatterOpen: true,
+        folderTree: { rootId: ROOT.rootId, expandedByDefault: false, exceptions: ["guides"] },
+      };
+      const memory: { state: UiState | null } = { state: before };
+      const saved: UiState[] = [];
+      const view = setup(fakeClient({ ...mapped(), memory, saved, loading }));
+      collapsePanel(view);
+      await settle();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(saved).toEqual([]);
+
+      release();
+      await settle();
+      expect(view.panel().dataset.collapsed).toBe("true");
+      await vi.advanceTimersByTimeAsync(5_000);
+      // The person's layout wins; everything else is what was remembered.
+      expect(saved).toEqual([{ ...before, layout: { files: { width: 280, collapsed: true } } }]);
+      await view.unmount();
+      expect(saved).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("saves nothing after loading when nothing changed", async () => {
+    const saved: UiState[] = [];
+    const { unmount } = setup(fakeClient({
+      ...mapped(),
+      saved,
+      remembered: { folderTree: { rootId: ROOT.rootId, expandedByDefault: true, exceptions: ["guides"] } },
+    }));
+    await settle();
+    await unmount();
+    expect(saved).toEqual([]);
+  });
+
+  it("leaves what was remembered alone when it closes before loading finishes", async () => {
+    const { release, loading } = gate();
+    const saved: UiState[] = [];
+    const view = setup(fakeClient({ ...mapped(), saved, loading }));
+    collapsePanel(view);
+    await settle();
+    await view.unmount();
+    release();
+    await settle();
+    expect(saved).toEqual([]);
+    expect(view.root.childElementCount).toBe(0);
+  });
+
+  it("keeps the remembered folders when something else is saved before the mapped folder is known", async () => {
+    const folderTree = { rootId: ROOT.rootId, expandedByDefault: false, exceptions: ["guides"] };
+    const memory: { state: UiState | null } = { state: { folderTree } };
+    const view = setup(fakeClient({ memory, rootGet: () => new Promise<never>(() => undefined) }));
+    await settle();
+    collapsePanel(view);
+    await view.unmount();
+    expect(memory.state).toEqual({ layout: { files: { width: 280, collapsed: true } }, folderTree });
+  });
+
+  it("remembers layout, headings and front matter in full beside a tree that does not fit", async () => {
+    const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+    // The reader's part and the tree's part, each filled to its last byte.
+    const collapsedHeadings: Record<string, string[]> = { "README.md": ["readme"] };
+    const layout = { files: { width: 300, collapsed: true } };
+    const reader = { layout, frontMatterOpen: true, collapsedHeadings };
+    for (let index = 0; bytes(reader) < 16_384 - 300; index += 1) collapsedHeadings[`doc-${index}.md`] = Array.from({ length: 40 }, (_, id) => `heading-${id}`);
+    collapsedHeadings["pad.md"] = ["p"];
+    collapsedHeadings["pad.md"] = ["p".repeat(1 + 16_384 - bytes(reader))];
+    expect(bytes(reader)).toBe(16_384);
+    const names = Array.from({ length: 380 }, (_, index) => `folder-${String(index).padStart(3, "0")}-${"x".repeat(70)}`);
+    const folderTree = { rootId: ROOT.rootId, expandedByDefault: false, exceptions: names };
+    names[0] += "x".repeat(32_768 - bytes(folderTree));
+    expect(bytes(folderTree)).toBe(32_768);
+
+    const client = (memory: { state: UiState | null }) => fakeClient({
+      rootGet: () => ({ root: ROOT, pickerAvailable: false }),
+      files: { "README.md": "---\ntitle: Readme\n---\n# Readme\n\nText.\n" },
+      memory,
+      snapshot: listing([
+        { depth: 0, name: "README.md", kind: "markdown" },
+        ...["new-1", "new-2", ...names].flatMap((name) => [
+          { depth: 0, name, kind: "folder" },
+          { depth: 1, name: `in-${name}.md`, kind: "markdown" },
+        ]),
+      ]),
+    });
+    const memory: { state: UiState | null } = {
+      state: { ...reader, layout: { files: { width: 300, collapsed: false } }, folderTree },
+    };
+
+    // Both parts at their limits still fit together.
+    const first = setup(client(memory));
+    await settle();
+    collapsePanel(first);
+    await first.unmount();
+    expect(memory.state).toEqual({ ...reader, folderTree });
+
+    // More headings than fit: only the headings give way.
+    const crowded = { state: { ...memory.state, collapsedHeadings: { "old.md": ["x".repeat(200)], ...collapsedHeadings } } as UiState | null };
+    const crowdedView = setup(client(crowded));
+    await settle();
+    crowdedView.root.querySelector<HTMLButtonElement>(".cloudless-panel-strip")!.click();
+    collapsePanel(crowdedView);
+    await crowdedView.unmount();
+    expect(crowded.state).toEqual({ ...reader, folderTree });
+
+    // More folders than fit: only the tree gives way, oldest change first.
+    const second = setup(client(memory));
+    await settle();
+    second.row("new-1")!.click();
+    second.row("new-2")!.click();
+    expect(second.row(names[0]!)!.getAttribute("aria-expanded")).toBe("true");
+    await second.unmount();
+    const { folderTree: tree, ...rest } = memory.state!;
+    expect(rest).toEqual(reader);
+    expect(bytes(tree)).toBeLessThanOrEqual(32_768);
+    expect(tree!.exceptions).toEqual([...names.slice(1), "new-1", "new-2"]);
+
+    const third = setup(client(memory));
+    await settle();
+    expect(third.panel().dataset.collapsed).toBe("true");
+    expect(third.panel().style.getPropertyValue("--cloudless-panel-width")).toBe("300px");
+    expect(third.row("new-1")!.getAttribute("aria-expanded")).toBe("true");
+    expect(third.row(names[0]!)!.getAttribute("aria-expanded")).toBe("false");
+    expect(third.row(names[1]!)!.getAttribute("aria-expanded")).toBe("true");
+    third.row("README.md")!.click();
+    await settle();
+    expect(third.main().querySelector("#readme")!.parentElement!.dataset.collapsed).toBe("true");
+    expect(third.main().querySelector("details")!.open).toBe(true);
+    await third.unmount();
   });
 });
 

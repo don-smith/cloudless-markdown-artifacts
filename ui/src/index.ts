@@ -15,6 +15,7 @@ import {
 } from "@cloudless/package-ui-sdk";
 
 import type { PackageContract, Root, UiState } from "./contract.generated";
+import { FolderExpansion } from "./folder-expansion";
 import { createExpandCollapseButtons } from "./icons";
 import { fromTarget, resourceLabel, toTarget } from "./links";
 import { ReaderMemory } from "./reader-memory";
@@ -39,8 +40,12 @@ import { STORY_STYLES } from "./styles/story";
 import { createStoryView } from "./story-view";
 import { createTreeView } from "./tree-view";
 
-/** The largest remembered UI state this UI sends, in compact JSON bytes. */
-export const UI_STATE_MAX_BYTES = 16_384;
+/** The most the layout, collapsed headings and front matter take of the remembered UI state, in compact JSON bytes. */
+const READER_STATE_MAX_BYTES = 16_384;
+/** The most the Files tree takes of it, apart from the rest so that neither crowds out the other. */
+const FOLDER_TREE_MAX_BYTES = 32_768;
+/** The largest remembered UI state this UI sends: both parts in full, and the JSON that joins them. */
+const UI_STATE_MAX_BYTES = READER_STATE_MAX_BYTES + FOLDER_TREE_MAX_BYTES + ',"folderTree":'.length;
 
 /** Every listed file's kind, by path. */
 function fileKinds(nodes: readonly TreeNode[], into = new Map<string, DocumentKind>()): Map<string, DocumentKind> {
@@ -55,9 +60,10 @@ function fileKinds(nodes: readonly TreeNode[], into = new Map<string, DocumentKi
  * Mounts the Package UI: the Files panel beside the reader, or the settings view.
  *
  * It returns its unmount synchronously, before the first request answers, so the Shell can take
- * the mount down while a request is still in flight. The panel layout, collapsed headings and the
- * front-matter disclosure are remembered in the Backend's memory through
- * `markdown-artifacts.ui_state.*`, so they survive a Package switch.
+ * the mount down while a request is still in flight. The panel layout, collapsed headings, the
+ * front-matter disclosure and the expanded folders are remembered in the Backend's memory through
+ * `markdown-artifacts.ui_state.*`, so they survive a Package switch. The first tree is drawn, and
+ * changes are saved, only once what was remembered has loaded.
  *
  * Every listed file and heading has an address, `files/<path>#<heading>` (see `links.ts`). With
  * the Shell's optional `context.links`, a target the Shell delivers opens through `navigate`, each
@@ -106,7 +112,8 @@ export function mount(context: PackageMountContext): PackageUnmount {
   let selected: string | undefined;
   /** The listed files of the current tree. */
   let kinds = new Map<string, DocumentKind>();
-  const treeView = createTreeView({ onSelect: (path) => void navigate(path) });
+  const expansion = new FolderExpansion(() => save());
+  const treeView = createTreeView({ expansion, onSelect: (path) => void navigate(path) });
   treeView.element.hidden = true;
   files.append(filesStatus, diagnostics, treeView.element);
 
@@ -125,8 +132,17 @@ export function mount(context: PackageMountContext): PackageUnmount {
   // A layout the person changed before the remembered one arrived wins over it.
   let layoutChanged = false;
   let layoutState: UiState["layout"];
+  // Each save replaces the whole remembered state, so none is made before it has loaded.
+  let restored = false;
+  let unsaved = false;
   const save = (): void => {
-    remembered.update(memory.state(layoutState, UI_STATE_MAX_BYTES));
+    if (!restored) {
+      unsaved = true;
+      return;
+    }
+    const state = memory.state(layoutState, READER_STATE_MAX_BYTES);
+    const folderTree = expansion.state(FOLDER_TREE_MAX_BYTES);
+    remembered.update(folderTree === undefined ? state : { ...state, folderTree });
   };
   const memory = new ReaderMemory(save);
   const reader = createReaderView({
@@ -532,9 +548,10 @@ export function mount(context: PackageMountContext): PackageUnmount {
     filesStatus.textContent = "Loading files…";
     showRootIntro(root);
     void listenForChanges()
-      .then(() => source.tree(pending.signal))
-      .then((tree) => {
+      .then(() => Promise.all([source.tree(pending.signal), restoring]))
+      .then(([tree]) => {
         if (unmounted) return;
+        expansion.open(root.rootId);
         showTree(tree);
         if (selected !== undefined) treeView.setSelected(selected);
         if (selected === undefined && !awaitingTarget) view.append(paragraph("Select a file to read it."));
@@ -555,14 +572,17 @@ export function mount(context: PackageMountContext): PackageUnmount {
     }
   }
 
-  void remembered.load().then((state) => {
+  const restoring = remembered.load().then((state) => {
     if (unmounted) return;
     if (!layoutChanged && state?.layout !== undefined) {
       layoutState = state.layout;
       layout.restore(state.layout);
     }
     memory.restore(state);
+    expansion.restore(state?.folderTree);
+    restored = true;
     reader.applyMemory();
+    if (unsaved) save();
   });
   // Registration never navigates by itself: the runtime delivers `initialTarget` to the handler.
   const cleanupNavigate = links?.onNavigate(onNavigate);

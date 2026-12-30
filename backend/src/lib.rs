@@ -76,6 +76,8 @@ pub const UI_STATE_TOO_LARGE: &str = "markdown-artifacts.ui_state_too_large";
 pub const MAX_LAYOUT_PANELS: usize = 16;
 /// The most documents whose collapsed headings are remembered (`collapsedHeadings.maxProperties`).
 pub const MAX_REMEMBERED_DOCUMENTS: usize = 50;
+/// The most folders remembered as differing from the tree's default (`folderTree.exceptions`).
+pub const MAX_FOLDER_EXCEPTIONS: usize = 512;
 
 /// One panel's remembered width, in CSS pixels, and whether it is collapsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,8 +87,19 @@ pub struct PanelEntry {
     pub collapsed: bool,
 }
 
+/// Which folders of the Files tree are expanded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FolderTree {
+    /// The mapping this belongs to. The UI ignores it for any other.
+    pub root_id: String,
+    pub expanded_by_default: bool,
+    /// Paths of the folders that differ from the default, the least recently changed first.
+    pub exceptions: Vec<String>,
+}
+
 /// What the UI remembers across a Package switch: its panel layout, the collapsed headings of
-/// recently read documents, and whether front matter is shown open.
+/// recently read documents, whether front matter is shown open, and the expanded folders.
 ///
 /// It lives in this activation's memory only. It is never written to the Package Data Directory,
 /// so a restart starts from the UI's defaults.
@@ -100,6 +113,8 @@ pub struct UiState {
     pub collapsed_headings: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub front_matter_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_tree: Option<FolderTree>,
 }
 
 impl UiState {
@@ -112,6 +127,10 @@ impl UiState {
                 .collapsed_headings
                 .as_ref()
                 .is_none_or(|documents| documents.len() <= MAX_REMEMBERED_DOCUMENTS)
+            && self
+                .folder_tree
+                .as_ref()
+                .is_none_or(|tree| tree.exceptions.len() <= MAX_FOLDER_EXCEPTIONS)
     }
 }
 
@@ -723,6 +742,7 @@ pub fn router() -> Router<State> {
                         serde_json::json!({
                             "panels": MAX_LAYOUT_PANELS,
                             "documents": MAX_REMEMBERED_DOCUMENTS,
+                            "folders": MAX_FOLDER_EXCEPTIONS,
                         }),
                     ));
                 }

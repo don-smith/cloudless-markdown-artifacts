@@ -1,4 +1,4 @@
-import { FolderExpansion } from "./folder-expansion";
+import type { FolderExpansion } from "./folder-expansion";
 import { filterTree } from "./reader/filter-tree";
 import { initialExpandedPaths, visibleItems, type VisibleTreeItem } from "./reader/visible-items";
 import type { TreeNode } from "./source";
@@ -11,7 +11,7 @@ import type { TreeNode } from "./source";
  * folder or moves into it, Left collapses it or moves to its parent, Enter and Space open a file
  * or toggle a folder.
  *
- * Folders start collapsed, and `FolderExpansion` keeps which are expanded for the mount. While a
+ * The caller's `FolderExpansion` says which folders are expanded, and hears of each toggle. While a
  * filter is active every matching folder is shown expanded, and toggles, Expand all and Collapse
  * all apply to the filtered view only, so clearing the filter brings back the earlier expansion
  * and cursor.
@@ -36,6 +36,8 @@ export type TreeView = Readonly<{
 }>;
 
 export type TreeViewOptions = Readonly<{
+  /** The unfiltered tree's folders. After changing it from outside, call `setTree`. */
+  expansion: FolderExpansion;
   /** Called when a file row is opened. */
   onSelect: (path: string) => void;
 }>;
@@ -50,6 +52,7 @@ const OVERSCAN = 20;
 const UNMEASURED_ROWS = 200;
 
 export function createTreeView(options: TreeViewOptions): TreeView {
+  const { expansion } = options;
   sequence += 1;
   const element = document.createElement("div");
   element.className = "tree-view";
@@ -80,8 +83,6 @@ export function createTreeView(options: TreeViewOptions): TreeView {
 
   let source: TreeNode[] = [];
   let query = "";
-  /** The unfiltered tree's folders, kept for the mount. */
-  const expansion = new FolderExpansion();
   /** Folders collapsed while the current filter is active; reset whenever the query changes. */
   let filterCollapsed = new Set<string>();
   let cursorPath: string | undefined;

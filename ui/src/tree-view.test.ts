@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { FolderExpansion } from "./folder-expansion";
 import { buildTree } from "./source";
 import { emulateStyleCsp } from "./testing/csp";
 import { createTreeView, type TreeView } from "./tree-view";
@@ -24,7 +25,7 @@ afterEach(() => {
 });
 
 function setup(onSelect = vi.fn()) {
-  view = createTreeView({ onSelect });
+  view = createTreeView({ expansion: new FolderExpansion(), onSelect });
   document.body.append(view.element);
   view.setTree(tree);
   return { view, onSelect };
@@ -223,7 +224,7 @@ describe("tree view", () => {
   });
 
   it("explains an empty tree", () => {
-    view = createTreeView({ onSelect: vi.fn() });
+    view = createTreeView({ expansion: new FolderExpansion(), onSelect: vi.fn() });
     document.body.append(view.element);
     view.setTree([]);
 
@@ -273,7 +274,7 @@ describe("tree view", () => {
         spacer.style.getPropertyValue("height"));
 
     function setupLarge(viewport?: number) {
-      view = createTreeView({ onSelect: vi.fn() });
+      view = createTreeView({ expansion: new FolderExpansion(), onSelect: vi.fn() });
       document.body.append(view.element);
       if (viewport !== undefined) {
         Object.defineProperty(treeElement(), "clientHeight", { configurable: true, value: viewport });
